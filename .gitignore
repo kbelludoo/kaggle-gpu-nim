@@ -1,0 +1,9 @@
+*.exe
+*.so
+*.dll
+nimcache/
+build/
+trabalho/
+kaggle.json
+kaggle_out/
+*.log
