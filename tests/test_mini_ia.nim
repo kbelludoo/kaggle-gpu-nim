@@ -48,3 +48,13 @@ suite "mini IA kaggle-gpu":
     writeFile(log, conteudo & "linha corrompida pesos=zz\n")
     check carregarMiniIaKaggle(log).pesos == ia.pesos
     removeFile(log)
+  test "loop ligado: poll que detecta mudanca grava log":
+    let log = getTempDir() / "mini_ia_loop_kaggle.log"
+    removeFile(log)
+    var ia = carregarMiniIaKaggle(log)
+    let m = MedidasKaggle(tempoDecorridoSec: 600, falhasPoll: 0)
+    discard ia.ajustar(m)  # mesmo caminho do wait
+    ia.aprender(m, saida = 0, funcionou = true)  # status mudou
+    check readFile(log).contains("resultado=bom")
+    check carregarMiniIaKaggle(log).pesos == ia.pesos
+    removeFile(log)
