@@ -76,3 +76,11 @@ nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/tes
 ## Licença
 
 MIT
+
+## Mini IA especialista (1,58 bit)
+
+`src/mini_ia.nim` é uma mini IA que entende somente do kaggle-gpu-nim: não conversa e não gasta cota sozinha. A partir de tempo decorrido, falhas de poll, mudança recente de status e tamanho da saída, ela ajusta o intervalo de polling do `wait` (limite 5–60 s, em volta do `--interval` configurado) e o timeout HTTP (limite 15–120 s). Pesos ternários -1/0/+1 empacotados 5 por byte; sem dados, mantém o padrão atual (10 s / 30 s).
+
+Log persistente: ao aprender, a mini IA anexa uma linha legível em `mini_ia.log` (`ts=<epoch> entradas=<csv normalizado> ajuste=<saída> resultado=bom|ruim pesos=<hex ternário>`), para IA ou programador ler depois; ao abrir, ela relê o log e retoma os pesos da última linha válida, sem perder o que coletou ao reiniciar. Para zerar o aprendizado, apague o `mini_ia.log` (ausente ou corrompido = pesos iniciais, sem erro).
+
+
