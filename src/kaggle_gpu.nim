@@ -10,6 +10,7 @@
 ##   3. --creds <arquivo> ou ~/.kaggle/kaggle.json
 
 import std/[base64, httpclient, json, os, strformat, strutils, times, uri]
+import mini_ia
 
 const
   DefaultApiBase = "https://www.kaggle.com/api/v1"
@@ -540,8 +541,11 @@ proc apiOutput(cfg: CliConfig, auth: AuthInfo): tuple[filesDownloaded: int, logS
       echo &"arquivo salvo: {dst}"
 
 proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
-  let deadline = epochTime() + cfg.maxWaitSec.float64
+  let inicioWait = epochTime()
+  let deadline = inicioWait + cfg.maxWaitSec.float64
   var notFoundRetries = 0
+  var ultimoStatus = ""
+  var statusMudouRecente = false
   while true:
     let res = apiStatusRaw(cfg, auth)
     if res.errMsg.len > 0:
@@ -559,6 +563,9 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
     let failureMsg = if failureNode != nil and failureNode.kind == JString:
                        failureNode.getStr("").strip()
                      else: ""
+    statusMudouRecente = ultimoStatus.len > 0 and
+                         statusLow != ultimoStatus
+    ultimoStatus = statusLow
     echo &"status: {statusRaw}"
     if statusLow == "complete":
       return statusRaw
@@ -568,7 +575,15 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
       fail(&"kernel encerrou com status '{statusRaw}'")
     if epochTime() >= deadline:
       fail(&"timeout aguardando conclusão após {cfg.maxWaitSec}s (último status: {statusRaw})")
-    sleep(cfg.intervalSec * 1000)
+    # Mini IA especialista ajusta o polling dentro de 5..60s,
+    # em volta do intervalo configurado (padrao 10s sem dados).
+    let ajuste = carregarMiniIaKaggle().ajustar(MedidasKaggle(
+      tempoDecorridoSec: int(epochTime() - inicioWait),
+      falhasPoll: notFoundRetries,
+      statusMudouRecente: statusMudouRecente),
+      baseIntervaloSec = cfg.intervalSec,
+      baseTimeoutSec = cfg.timeoutSec)
+    sleep(ajuste.intervaloPollSec * 1000)
 
 proc printHelp() =
   echo """kaggle_gpu — runner Nim puro para treinar torchnim na GPU do Kaggle
