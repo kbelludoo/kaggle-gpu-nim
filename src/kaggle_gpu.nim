@@ -546,6 +546,9 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
   var notFoundRetries = 0
   var ultimoStatus = ""
   var statusMudouRecente = false
+  var iaKaggle = carregarMiniIaKaggle()
+  var medidasPoll: MedidasKaggle
+  var pollPendente = false
   while true:
     let res = apiStatusRaw(cfg, auth)
     if res.errMsg.len > 0:
@@ -567,9 +570,20 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
                          statusLow != ultimoStatus
     ultimoStatus = statusLow
     echo &"status: {statusRaw}"
+    # Sinal real do loop: o poll anterior detectou mudanca de
+    # status (bom) ou so repetiu o mesmo status (ruim).
+    if pollPendente and statusLow != "complete" and
+       statusLow notin ["error", "failed", "cancelacknowledged", "cancelled", "canceled"]:
+      iaKaggle.aprender(medidasPoll, saida = 0,
+                        funcionou = statusMudouRecente)
+      pollPendente = false
     if statusLow == "complete":
+      if pollPendente:
+        iaKaggle.aprender(medidasPoll, saida = 0, funcionou = true)
       return statusRaw
     if statusLow in ["error", "failed", "cancelacknowledged", "cancelled", "canceled"]:
+      if pollPendente:
+        iaKaggle.aprender(medidasPoll, saida = 0, funcionou = false)
       if failureMsg.len > 0:
         fail(&"kernel encerrou com status '{statusRaw}': {failureMsg}")
       fail(&"kernel encerrou com status '{statusRaw}'")
@@ -577,12 +591,14 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
       fail(&"timeout aguardando conclusão após {cfg.maxWaitSec}s (último status: {statusRaw})")
     # Mini IA especialista ajusta o polling dentro de 5..60s,
     # em volta do intervalo configurado (padrao 10s sem dados).
-    let ajuste = carregarMiniIaKaggle().ajustar(MedidasKaggle(
+    medidasPoll = MedidasKaggle(
       tempoDecorridoSec: int(epochTime() - inicioWait),
       falhasPoll: notFoundRetries,
-      statusMudouRecente: statusMudouRecente),
+      statusMudouRecente: statusMudouRecente)
+    let ajuste = iaKaggle.ajustar(medidasPoll,
       baseIntervaloSec = cfg.intervalSec,
       baseTimeoutSec = cfg.timeoutSec)
+    pollPendente = true
     sleep(ajuste.intervaloPollSec * 1000)
 
 proc printHelp() =
