@@ -11,7 +11,8 @@ CLI em **Nim 2.4+ puro** (zero dependências externas, somente stdlib) para disp
 - **Gerador de script GPU (`gen-script`)**:
   - **Modo `torchnim` (padrão):** gera script Python para clonar o repo, compilar `nvcc -arch=sm_XX` e rodar o alvo Nim na GPU do Kaggle.
   - **Modo bundle/residente (`--resident` / `--bundle-dir` / `--cu`):** empacota arquivos locais (`.cu/.h/.cuh/.nim/.nims/.cfg`) em base64 + SHA-256 puro-Nim (FIPS 180-4) dentro do script Python, valida integridade na extração, suporta `--arch auto` (detecta `compute_cap` via `nvidia-smi`) e `--extract-only <dir>` para verificação local.
-- **Ciclo completo na REST API v1**: `push`, `status`, `wait`, `output` e `run` ponta a ponta.
+- **Ciclo completo na REST API v1**: `push`, `status`, `wait`, `output` e `run` ponta a ponta, mais `dataset-push` (sobe arquivo como dataset privado, cria ou gera nova versão) para dados que não cabem no teto de 1 MB da fonte do kernel.
+- **Presets residentes**: `--resident` (suíte GPU-residente), `--resident-ternary` (treino 1,5-bit nascendo ternário) e `--resident-tft` (julgadora ternária de TFT com dado real); cada preset embute só os fontes da própria suíte.
 - **Proteções embutidas**:
   - Detecta erros silenciosos dentro de respostas `HTTP 200` do `POST /kernels/push` (ex.: `error`, `hasError`, `versionNumber: 0` sem `ref`).
   - Normaliza `ref` com prefixo `/code/` retornado pelo `POST /kernels/push` (ex.: `/code/owner/slug-normalizado`) durante o comando `run`.
@@ -177,9 +178,56 @@ Execução única na Tesla T4 (`kbelludoolord/ternary-penalty-sweep`, version=1,
 
 Picos de val_acc: **A em 1.5 → 53,22%** (+0,59 p.p. vs 1.0), **B em 0.75 → 50,39%** (+2,83 p.p. vs 1.0), **C em 2.0 → 44,34%** (+0,78 p.p. vs 1.0, curva ruidosa e não monotônica). Limites honestos: dataset sintético e seed única, val_acc em 1024 amostras (diferenças de ~1 p.p. são ~10 amostras); B satura no teto do acumulador int4 (penalidade 1.5 e 2.0 dão o mesmo limiar 7 e resultado idêntico); loss de treino é do batch final B=64 e a A segue com overfitting parcial (val_loss sobe com a penalidade mesmo quando val_acc sobe).
 
+## Julgadora ternária de TFT na T4 (`--resident-tft`)
+
+Treino da julgadora de força de tabuleiro de TFT nascendo ternária, com dado real de partidas ranked e a régua de pares do mesmo lobby. Rede `D→512→1` (força escalar por tabuleiro), pesos só como trits `I2_S`, forward/backward via `__dp4a`, acumulador inteiro do treinador residente (variante A int8 ou B int4), zero peso float e zero Adam FP32. Loss par a par dentro do lobby (28 pares/partida, peso maior quando o vencedor ficou no topo) + termo top4 (peso 0,25) sobre a mesma força; o rótulo é a colocação real, sem professor. Escalas fixas declaradas (`0,12` / `0,04`) e biases FP32 são os únicos floats por camada.
+
+- `resident/tft_extrator.nim`: extrator de características (cópia vendorizada do pipeline de TFT): unidade por estrela, itens, sinergias com tier, nível. Ouro restante, rodada da eliminação, dano e puuid ficam fora (vazam o placar).
+- `resident/tft_pack.nim`: empacota a pasta de partidas no dataset binário compacto `TFTB` v2 + versão comprimida `.tftbin.lz` (LZ77 em Nim puro) + manifesto JSON com contagens e SHA-256. Split 80/20 por partida (semente 42), vocabulário só do treino, validação de 15% do treino. Dataset e pesos nunca vão para o git.
+- `resident/tft_kernels.cu` + `resident/tft_runner.nim`: treino na GPU com validação a cada época, snapshot dos melhores trits e parada antecipada; `--sweep` treina uma grade declarada de configurações e escolhe pela validação (teste só é medido no vencedor). Avaliação final em CPU com os trits exportados: pares, pares do mesmo nível, AUC top4 e regra simples (estrelas + itens + nível) na mesma régua. Pesos exportados `.tftw` (JSON + trits 5/byte).
+
+A fonte do kernel no Kaggle tem teto de 1 MB, então o dataset vai como dataset privado anexado (`dataset-push`, cria ou gera nova versão), não embutido no script; o SHA-256 do dataset descomprimido é impresso no log e gravado nas métricas. Para lote pequeno, `--tft-dataset arquivo.tftbin.lz` embute no bundle com SHA-256 conferido na extração.
+
+```bash
+export PATH="$HOME/.nimble/bin:$PATH"
+nim c -d:release --mm:orc -o:build/tft_pack resident/tft_pack.nim
+nim c -d:release --mm:orc -o:build/tft_runner resident/tft_runner.nim
+nim c -d:release -d:ssl --mm:orc --opt:size -o:build/kaggle_gpu src/kaggle_gpu.nim
+./build/tft_runner --self-test-cpu --out trabalho/self_test_tft.json
+
+# 1) Empacotar as partidas (pasta com os JSON do coletor)
+./build/tft_pack --dataset <pasta/partidas> --out resident/tft_dataset.tftbin
+
+# 2) Subir o dataset privado (cria ou gera nova versão)
+./build/kaggle_gpu dataset-push --slug SEU_USER/tft-ternary-dataset \
+  --title "TFT Ternary Dataset" --file resident/tft_dataset.tftbin.lz
+
+# 3) Treinar na T4 com a grade de configurações
+./build/kaggle_gpu run --slug SEU_USER/tft-ternary-judge \
+  --title "TFT Ternary Judge" --resident-tft --arch auto \
+  --machine-shape NvidiaTeslaT4 --dataset SEU_USER/tft-ternary-dataset \
+  --args "--dataset /kaggle/input/tft-ternary-dataset/tft_dataset.tftbin.lz --out metrics_tft.json --save-weights pesos_tft.tftw --sweep --epochs 40 --patience 10" \
+  --interval 10 --max-wait 600 --out kaggle_out/tft
+```
+
+Repetir com um lote maior (ex.: o farm da VPS) é o mesmo caminho trocando só a pasta do passo 1: o `dataset-push` gera nova versão do mesmo dataset e o comando do passo 3 não muda.
+
+### Prova medida (lote local BR, Tesla T4)
+
+Dataset: 2.648 partidas ranked (71 puladas), split treino 1.802 / validação 317 / teste 529 partidas (14.416 / 2.536 / 4.232 tabuleiros), vocabulário 580 (`D=592` com padding), `TFTB` 1.363.554 bytes (`.lz` 827.614), SHA-256 `9ac7f4908fea7e41a5549748f179d886f722b61e79a7ce07f5eccc5ad63fc7c4` no log e nas métricas. Execução `kbelludoolord/tft-ternary-judge` version=2: parede 47,0 s, `status: "PASS"`, 0 warnings do `nvcc`, Nim 2.4.4 no log, grade de 7 configurações em 8,5 s de treino total. Escolhida pela validação: **variante A (int8), penalty 0,75, batch 32 partidas, melhor época 36/40, validação 87,7% nos pares, treino 2,0 s**.
+
+| Régua no teste (529 partidas) | Julgadora ternária | Regra simples |
+| :--- | ---: | ---: |
+| Pares do mesmo lobby | **87,8%** | 85,3% |
+| Pares do mesmo nível (4.616 pares) | **83,9%** | 81,0% |
+| AUC top4 | **0,925** | 0,908 |
+| Erro médio de colocação | **0,77** | 0,82 |
+
+Pesos exportados: 82 KB (teto da régua: 256 KB; pares ≥ 62% e AUC ≥ 0,70 cumpridos com folga, acima da regra simples no mesmo teste). Grade completa (validação): B/0,75 → 77,9%; B/1,5 → 82,0%; A/0,75 → 87,7%; A/1,5 → 86,6%; A/3,0 → 87,6%; A/1,5 batch 64 → 87,6%; A/1,5 outra seed → 86,3%. A variante B (int4) oscila e fica abaixo da regra simples neste problema; a A (int8) é a que aprende além da contagem. Limites honestos: lote só BR e menor que a referência da RX 6600 (6.864 partidas, 88,1% pares / 84,0% mesmo nível / AUC 0,935, split diferente); número de prova de pipeline, não medida final do jogo — com o lote grande o mesmo comando reempacota e retreina.
+
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 26 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 27 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim

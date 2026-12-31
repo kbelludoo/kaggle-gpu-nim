@@ -63,8 +63,12 @@ type
     enableInternet: bool
     isPrivate: bool
     machineShape: string
+    autoSlug: bool
     residentMode: bool
     residentTernaryMode: bool
+    residentTftMode: bool
+    tftDatasetPath: string
+    filePath: string
     bundleDir: string
     cuFile: string
     timeoutSec: int
@@ -400,19 +404,34 @@ proc collectBundleFiles(bundleDir: string): seq[tuple[rel, full: string]] =
 proc generateBundleScript(cfg: CliConfig): string =
   let bundleDir = if cfg.bundleDir.len > 0: cfg.bundleDir else: "resident"
   let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile
+                elif cfg.residentTftMode: "tft_kernels.cu"
                 elif cfg.residentTernaryMode: "ternary_train_kernels.cu"
                 else: "gpu_resident_kernels.cu").replace('\\', '/')
   let target = (if cfg.target.len > 0 and cfg.target != DefaultTarget: cfg.target
+                elif cfg.residentTftMode: "tft_runner.nim"
                 elif cfg.residentTernaryMode: "ternary_train_runner.nim"
                 elif cfg.residentMode: "gpu_resident_runner.nim"
                 else: cfg.target).replace('\\', '/')
   let arch = if cfg.arch.len > 0: cfg.arch else: DefaultArch
   let nimVer = if cfg.nimVersion.len > 0: cfg.nimVersion else: DefaultNimVersion
   let saveGlobs = if cfg.saveGlobs.len > 0: cfg.saveGlobs
+                  elif cfg.residentTftMode: @["*.log", "*.json", "*.tftw"]
                   elif cfg.residentTernaryMode: @["*.log", "*.json", "*.i2s"]
                   else: @["*.log", "*.json"]
 
-  let files = collectBundleFiles(bundleDir)
+  var files = collectBundleFiles(bundleDir)
+  if cfg.bundleDir.len == 0 and
+     (cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode):
+    # Preset embute só os fontes da própria suíte: a fonte do kernel
+    # no Kaggle tem teto de 1 MB e as suítes não se importam entre si.
+    let prefixo = if cfg.residentTftMode: "tft_"
+                  elif cfg.residentTernaryMode: "ternary_train_"
+                  else: "gpu_resident_"
+    var filtrados: seq[tuple[rel, full: string]] = @[]
+    for item in files:
+      if item.rel.startsWith(prefixo):
+        filtrados.add item
+    files = filtrados
   var hasCu = false
   var hasTarget = false
   var bundleArr = newJArray()
@@ -426,12 +445,47 @@ proc generateBundleScript(cfg: CliConfig): string =
       "sha256": digest,
       "b64": encode(raw, safe = false).replace("\r", "").replace("\n", "")
     }
+  if cfg.tftDatasetPath.len > 0 and not cfg.residentTftMode:
+    fail("--tft-dataset só pode ser usado com --resident-tft")
+  if cfg.residentTftMode and cfg.tftDatasetPath.len == 0 and
+     cfg.datasets.len == 0:
+    fail("--resident-tft exige --tft-dataset <arquivo.tftbin.lz> " &
+         "(embutido, lote pequeno) ou --dataset owner/nome " &
+         "(anexado, via dataset-push)")
+  if cfg.residentTftMode and cfg.tftDatasetPath.len > 0:
+    # Dataset binário TFT embutido entra só por caminho explícito
+    # validado, nunca varrendo a pasta do bundle: collectBundleFiles
+    # segue só com fontes. O SHA-256 vai no bundle e é conferido na
+    # extração. Sem --tft-dataset, o dataset vem anexado via
+    # --dataset (caminho que escala além do teto de 1 MB da fonte).
+    if not fileExists(cfg.tftDatasetPath):
+      fail(&"dataset TFT não encontrado: {cfg.tftDatasetPath}")
+    let lowerPath = cfg.tftDatasetPath.toLowerAscii()
+    let entryName =
+      if lowerPath.endsWith(".tftbin.lz"): "tft_dataset.tftbin.lz"
+      elif lowerPath.endsWith(".tftbin"): "tft_dataset.tftbin"
+      else:
+        fail(&"dataset TFT deve terminar em .tftbin ou .tftbin.lz: " &
+             cfg.tftDatasetPath)
+    let rawDataset = readFile(cfg.tftDatasetPath)
+    if rawDataset.len == 0 or rawDataset.len > 64 * 1024 * 1024:
+      fail(&"dataset TFT com tamanho inválido: {rawDataset.len} bytes " &
+           "(esperado 1..67108864)")
+    bundleArr.add %*{
+      "path": entryName,
+      "sha256": sha256Hex(rawDataset),
+      "b64": encode(rawDataset, safe = false).replace("\r", "").replace("\n", "")
+    }
   if not hasCu:
     fail(&"arquivo CUDA '{cuFile}' não encontrado dentro de '{bundleDir}'")
   if not hasTarget:
     fail(&"arquivo alvo Nim '{target}' não encontrado dentro de '{bundleDir}'")
 
   let bundleJsonLit = $bundleArr
+  if bundleJsonLit.len > 940_000:
+    fail(&"bundle grande demais para a fonte do kernel no Kaggle " &
+         &"(teto de 1 MB; bundle embutido tem {bundleJsonLit.len} bytes). " &
+         "Para TFT, use o dataset comprimido .tftbin.lz do tft_pack.")
   let cuLit = pyStrLiteral(cuFile)
   let targetLit = pyStrLiteral(target)
   let argsLit = pyStrLiteral(cfg.targetArgs)
@@ -622,7 +676,8 @@ if __name__ == "__main__":
 """
 
 proc generateScript(cfg: CliConfig): string =
-  if cfg.residentMode or cfg.residentTernaryMode or cfg.bundleDir.len > 0:
+  if cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
+     cfg.bundleDir.len > 0:
     return generateBundleScript(cfg)
   let repo = if cfg.repo.len > 0: cfg.repo else: DefaultRepo
   let branch = if cfg.branch.len > 0: cfg.branch else: DefaultBranch
@@ -743,6 +798,141 @@ if __name__ == "__main__":
     main()
 """
 
+proc apiDatasetPush(cfg: CliConfig, auth: AuthInfo) =
+  ## Sobe um arquivo como dataset privado do Kaggle: pede token+URL
+  ## assinada, faz PUT dos bytes (sem Authorization: a URL já é
+  ## assinada e a credencial não vai para terceiro) e cria o dataset
+  ## ou uma nova versão se ele já existir. É o transporte que escala
+  ## além do teto de 1 MB da fonte do kernel.
+  let (owner, name) = splitSlug(cfg.slug)
+  if cfg.filePath.len == 0:
+    fail("dataset-push exige --file <caminho>")
+  if not fileExists(cfg.filePath):
+    fail(&"arquivo não encontrado: {cfg.filePath}")
+  let raw = readFile(cfg.filePath)
+  if raw.len == 0:
+    fail(&"arquivo vazio: {cfg.filePath}")
+  let fileName = extractFilename(cfg.filePath)
+  let modifiedSec = getFileInfo(cfg.filePath).lastWriteTime.toUnix()
+  let base = stripTrailingSlash(cfg.apiBase)
+
+  proc postJson(url, body: string): tuple[code: int, node: JsonNode,
+                                           rawBody: string] =
+    let client = newClient(cfg.timeoutSec, targetUrl = url)
+    defer: client.close()
+    client.headers = newHttpHeaders({
+      "Authorization": auth.headerValue,
+      "Content-Type": "application/json",
+      "Accept": "application/json"
+    })
+    var resp: Response
+    try:
+      resp = client.request(url, httpMethod = HttpPost, body = body)
+    except CatchableError as e:
+      fail(&"falha de rede em POST {url}: {e.msg}")
+    result.code = resp.code.int
+    result.rawBody = resp.body
+    try:
+      result.node = parseJson(resp.body)
+    except JsonParsingError:
+      result.node = newJObject()
+
+  let uploadUrl = base & "/datasets/upload/file/" & $raw.len & "/" &
+                  $modifiedSec
+  # fileName vai form-encoded (como no cliente oficial); em JSON o
+  # servidor ignora e o blob nasce sem path ("Path must be non-null").
+  let upClient = newClient(cfg.timeoutSec, targetUrl = uploadUrl)
+  defer: upClient.close()
+  upClient.headers = newHttpHeaders({
+    "Authorization": auth.headerValue,
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Accept": "application/json"
+  })
+  var upResp: Response
+  try:
+    upResp = upClient.request(uploadUrl, httpMethod = HttpPost,
+                              body = "fileName=" & encodeUrl(fileName))
+  except CatchableError as e:
+    fail(&"falha de rede em POST /datasets/upload/file: {e.msg}")
+  var up: tuple[code: int, node: JsonNode, rawBody: string]
+  up.code = upResp.code.int
+  up.rawBody = upResp.body
+  try:
+    up.node = parseJson(upResp.body)
+  except JsonParsingError:
+    up.node = newJObject()
+  if up.code < 200 or up.code >= 300:
+    fail(&"POST /datasets/upload/file retornou HTTP {up.code}: " &
+         sanitizeBody(up.rawBody))
+  let token = up.node.getOrDefault("token").getStr("")
+  let createUrl = up.node.getOrDefault("createUrl").getStr("")
+  if token.len == 0 or createUrl.len == 0:
+    fail(&"resposta de upload sem token/createUrl: " &
+         sanitizeBody(up.rawBody))
+
+  let putClient = newClient(max(cfg.timeoutSec, 300),
+                            targetUrl = createUrl)
+  defer: putClient.close()
+  putClient.headers = newHttpHeaders({
+    "Content-Type": "application/octet-stream",
+    # Sessão resumível do GCS: um PUT só finaliza com Content-Range
+    # cobrindo o arquivo inteiro; sem ele o blob fica sem path.
+    "Content-Range": "bytes 0-" & $(raw.len - 1) & "/" & $raw.len
+  })
+  var putResp: Response
+  try:
+    putResp = putClient.request(createUrl, httpMethod = HttpPut,
+                                body = raw)
+  except CatchableError as e:
+    fail(&"falha de rede no PUT do arquivo do dataset: {e.msg}")
+  echo &"dataset-push: PUT {raw.len} bytes -> HTTP {putResp.code.int}"
+  if not isOkStatus(putResp.code):
+    fail(&"PUT do arquivo do dataset retornou HTTP " &
+         &"{putResp.code.int}: {sanitizeBody(putResp.body)}")
+
+  let title = if cfg.title.len > 0: cfg.title
+              else: name.replace('-', ' ')
+  let createPayload = %*{
+    "ownerSlug": owner,
+    "slug": name,
+    "title": title,
+    "subtitle": "dataset binario TFTB comprimido (tft_pack)",
+    "description": "Tabuleiros TFT extraidos em formato binario " &
+                   "compacto para treino ternario; gerado por " &
+                   "resident/tft_pack.nim do kaggle-gpu-nim.",
+    "isPrivate": true,
+    "licenseName": "CC0-1.0",
+    "convertToCsv": false,
+    "files": [{"name": fileName, "path": fileName, "token": token}]
+  }
+  let created = postJson(base & "/datasets/create/new", $createPayload)
+  let createErr = created.node.getOrDefault("error").getStr("").strip()
+  if created.code >= 200 and created.code < 300 and createErr.len == 0:
+    let refStr = created.node.getOrDefault("ref").getStr("")
+    echo &"dataset-push ok: slug={owner}/{name} ref={refStr} " &
+         &"arquivo={fileName} bytes={raw.len} (criado)"
+    return
+  # Já existe: nova versão com o mesmo arquivo.
+  let versionPayload = %*{
+    "versionNotes": "atualização via kaggle_gpu dataset-push",
+    "convertToCsv": false,
+    "deleteOldVersions": false,
+    "files": [{"name": fileName, "path": fileName, "token": token}]
+  }
+  let versioned = postJson(
+    base & "/datasets/create/version/" & owner & "/" & name,
+    $versionPayload)
+  let versionErr = versioned.node.getOrDefault("error").getStr("").strip()
+  if versioned.code >= 200 and versioned.code < 300 and
+     versionErr.len == 0:
+    let refStr = versioned.node.getOrDefault("ref").getStr("")
+    echo &"dataset-push ok: slug={owner}/{name} ref={refStr} " &
+         &"arquivo={fileName} bytes={raw.len} (nova versão)"
+    return
+  fail(&"dataset-push falhou: create HTTP {created.code} " &
+       &"erro='{createErr}'; version HTTP {versioned.code} " &
+       &"erro='{versionErr}' corpo={sanitizeBody(versioned.rawBody)}")
+
 proc apiPush(cfg: CliConfig, auth: AuthInfo): JsonNode =
   let (owner, name) = splitSlug(cfg.slug)
   let scriptText =
@@ -754,7 +944,8 @@ proc apiPush(cfg: CliConfig, auth: AuthInfo): JsonNode =
       generateScript(cfg)
   let title = if cfg.title.len > 0: cfg.title else: name.replace('-', ' ')
   let payload = %*{
-    "slug": owner & "/" & name,
+    # --auto-slug: slug vazio e o Kaggle gera a partir do título.
+    "slug": (if cfg.autoSlug: "" else: owner & "/" & name),
     "newTitle": title,
     "text": scriptText,
     "language": "python",
@@ -998,6 +1189,7 @@ Comandos:
   wait          Aguarda conclusão do kernel (queued/running -> complete)
   output        Baixa kernel.log e arquivos de saída do kernel
   run           Executa push -> wait -> output ponta a ponta
+  dataset-push  Sobe arquivo como dataset privado do Kaggle (cria ou nova versão)
 
 Opções principais:
   --slug owner/kernel-slug    Identificador do kernel no Kaggle
@@ -1011,6 +1203,10 @@ Opções principais:
   --target caminho.nim        Alvo Nim (padrão: tests/test_cuda.nim)
   --resident                  Empacota suite GPU-residente local (resident/)
   --resident-ternary          Empacota treino 1,5-bit ternario sem peso float (resident/ternary_train_*)
+  --resident-tft              Empacota julgadora ternaria de TFT (resident/tft_*)
+  --tft-dataset arquivo.tftbin.lz Dataset binario TFT comprimido embutido no bundle (SHA-256 no bundle)
+  --file caminho              Arquivo do dataset-push (ex.: resident/tft_dataset.tftbin.lz)
+  --auto-slug                 Push com slug vazio; Kaggle gera o slug a partir do --title
   --bundle-dir dir            Empacota pasta local .cu/.h/.nim com SHA-256 embutido
   --cu arquivo.cu             Arquivo CUDA relativo ao bundle (padrão: gpu_resident_kernels.cu)
   --args "..."                Argumentos passados ao binário compilado
@@ -1114,6 +1310,14 @@ proc parseCli(): CliConfig =
         result.residentMode = optBoolVal()
       of "resident-ternary":
         result.residentTernaryMode = optBoolVal()
+      of "resident-tft":
+        result.residentTftMode = optBoolVal()
+      of "tft-dataset":
+        result.tftDatasetPath = needVal()
+      of "file":
+        result.filePath = needVal()
+      of "auto-slug":
+        result.autoSlug = optBoolVal()
       of "bundle-dir":
         result.bundleDir = needVal()
       of "cu":
@@ -1194,6 +1398,10 @@ proc main() =
       echo &"script gerado: {cfg.outPath} ({script.len} bytes)"
     else:
       stdout.write(script)
+  of "dataset-push":
+    ensureSlug(cfg)
+    let auth = resolveAuth(cfg.credsPath)
+    apiDatasetPush(cfg, auth)
   of "push":
     ensureSlug(cfg)
     let auth = resolveAuth(cfg.credsPath)

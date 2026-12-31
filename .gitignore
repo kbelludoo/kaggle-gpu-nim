@@ -8,3 +8,7 @@ kaggle.json
 kaggle_out/
 *.log
 mini_ia.log
+*.tftbin
+*.tftbin.lz
+*.tftbin.manifest.json
+*.tftw

@@ -795,6 +795,83 @@ proc main() =
           check decoded == readFile("resident" / "ternary_train_runner.nim")
       check sawCu and sawNim
 
+    test "gen-script --resident-tft embute dataset binário com SHA-256 e exige --tft-dataset":
+      # Sem dataset o preset falha fechado.
+      let semDataset = runCli(["gen-script", "--resident-tft",
+                               "--arch", "auto",
+                               "--out", tmpRoot / "tft_sem_dataset.py"])
+      check semDataset.code == 1
+      # Dataset binário sintético (bytes não-texto) entra só pelo
+      # caminho explícito validado, com SHA-256 conferido em Nim puro.
+      let datasetPath = tmpRoot / "tft_dataset.tftbin.lz"
+      var datasetBytes = "TFTB"
+      for i in 0 ..< 512:
+        datasetBytes.add char(i mod 256)
+      writeFile(datasetPath, datasetBytes)
+      let scriptOut = tmpRoot / "resident_tft_runner.py"
+      let r = runCli([
+        "gen-script", "--resident-tft", "--arch", "auto",
+        "--tft-dataset", datasetPath,
+        "--args", "--dataset tft_dataset.tftbin.lz --out metrics_tft.json " &
+                  "--save-weights pesos_tft.tftw",
+        "--out", scriptOut
+      ])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("tft_kernels.cu")
+      check txt.contains("tft_runner.nim")
+      check txt.contains("*.tftw")
+      check txt.contains("metrics_tft.json")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      var sawCu = false
+      var sawNim = false
+      var sawDataset = false
+      for entry in entries:
+        let rel = entry["path"].getStr()
+        let expectedSha = entry["sha256"].getStr().toLowerAscii()
+        let decoded = decode(entry["b64"].getStr())
+        check sha256HexTest(decoded) == expectedSha
+        if rel == "tft_kernels.cu":
+          sawCu = true
+          check decoded == readFile("resident" / "tft_kernels.cu")
+        elif rel == "tft_runner.nim":
+          sawNim = true
+          check decoded == readFile("resident" / "tft_runner.nim")
+        elif rel == "tft_dataset.tftbin.lz":
+          sawDataset = true
+          check decoded == datasetBytes
+      check sawCu and sawNim and sawDataset
+      # Extensão errada também falha fechado.
+      let badPath = tmpRoot / "dataset.bin"
+      writeFile(badPath, datasetBytes)
+      let badExt = runCli(["gen-script", "--resident-tft",
+                           "--tft-dataset", badPath,
+                           "--out", tmpRoot / "tft_bad_ext.py"])
+      check badExt.code == 1
+      # Modo anexado (--dataset, via dataset-push): sem embed, só fontes.
+      let anexadoOut = tmpRoot / "resident_tft_anexado.py"
+      let anexado = runCli([
+        "gen-script", "--resident-tft", "--arch", "auto",
+        "--dataset", "alice/tft-ternary-dataset",
+        "--args", "--dataset /kaggle/input/tft-ternary-dataset/" &
+                  "tft_dataset.tftbin.lz --out metrics_tft.json",
+        "--out", anexadoOut
+      ])
+      check anexado.code == 0
+      let txtAnexado = readFile(anexadoOut)
+      check txtAnexado.contains("tft_kernels.cu")
+      check not txtAnexado.contains("\"path\": \"tft_dataset.tftbin.lz\"")
+      # Bundle do preset só leva fontes da própria suíte.
+      check not txtAnexado.contains("ternary_train_kernels.cu")
+      check not txtAnexado.contains("gpu_resident_kernels.cu")
+
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
   for _ in 1 .. 30:
