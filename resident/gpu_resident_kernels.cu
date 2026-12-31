@@ -23,17 +23,20 @@ namespace cg = cooperative_groups;
 #define MEGA_VOCAB  1024
 #define MEGA_LAYERS 4
 
-#define MODE_FP32 0
-#define MODE_Q8_0 1
-#define MODE_I2_S 2
+#define MODE_FP32      0
+#define MODE_Q8_0      1
+#define MODE_I2_S      2
+#define MODE_I2_S_DP4A 3
 
 #define Q8_BLOCK_SIZE 32
 #define Q8_BLOCK_BYTES 34
 
-#define BW_FP32 0
-#define BW_FP16 1
-#define BW_Q8_0 2
-#define BW_I2_S 3
+#define BW_FP32      0
+#define BW_FP16      1
+#define BW_Q8_0      2
+#define BW_I2_S      3
+#define BW_I2_S_DP4A 4
+#define BW_NUM_FMTS  5
 
 #define SUP_RING_CAPACITY 64
 #define SUP_VECTOR_DIM    64
@@ -340,6 +343,68 @@ __device__ __forceinline__ float dot_row_i2_s(
     return block_reduce_sum_fast(acc * scale, smem);
 }
 
+__host__ __device__ __forceinline__ int8_t quant_i8_sym_round(float v) {
+    float r = (v >= 0.0f) ? floorf(v + 0.5f) : ceilf(v - 0.5f);
+    int q = (int)r;
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return (int8_t)q;
+}
+
+__device__ __forceinline__ int32_t unpack_4trits_i8x4(uint32_t b) {
+    uint32_t pos = ((b & 0x55u) * 0x00041041u) & 0x01010101u;
+    uint32_t neg = (((b >> 1) & 0x55u) * 0x00041041u) & 0x01010101u;
+    uint32_t clean_pos = pos & (~neg);
+    uint32_t clean_neg = neg & (~pos);
+    return (int32_t)(clean_pos | (clean_neg * 0xFFu));
+}
+
+__device__ __forceinline__ float dot_row_i2_s_dp4a(
+    const uint32_t* __restrict__ w_row,
+    const int32_t* __restrict__ x_q8_i32,
+    int cols,
+    float combined_scale,
+    float* smem
+) {
+    int n_uints = cols / 16;
+    int acc = 0;
+    for (int u = (int)threadIdx.x; u < n_uints; u += BLOCK_SIZE) {
+        uint32_t p = w_row[u];
+        int xb = u * 4;
+        acc = __dp4a(unpack_4trits_i8x4(p & 0xFFu), x_q8_i32[xb + 0], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p >> 8) & 0xFFu), x_q8_i32[xb + 1], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p >> 16) & 0xFFu), x_q8_i32[xb + 2], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p >> 24) & 0xFFu), x_q8_i32[xb + 3], acc);
+    }
+    return block_reduce_sum_fast((float)acc * combined_scale, smem);
+}
+
+__device__ __forceinline__ float block_reduce_max(float val, float* smem) {
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        if (other > val) val = other;
+    }
+    if (lane == 0) smem[wid] = val;
+    __syncthreads();
+    if (wid == 0) {
+        float wval = (lane < (BLOCK_SIZE >> 5)) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float other = __shfl_down_sync(0xFFFFFFFFu, wval, offset);
+            if (other > wval) wval = other;
+        }
+        if (lane == 0) smem[0] = wval;
+    }
+    __syncthreads();
+    float res = smem[0];
+    __syncthreads();
+    return res;
+}
+
 __device__ __forceinline__ float dot_row_dispatch(
     int mode,
     const void* __restrict__ base_ptr,
@@ -347,6 +412,8 @@ __device__ __forceinline__ float dot_row_dispatch(
     int cols,
     float scale,
     const float* __restrict__ x,
+    const int8_t* __restrict__ x_q8,
+    float x_q8_scale,
     float* smem
 ) {
     if (mode == MODE_FP32) {
@@ -356,6 +423,10 @@ __device__ __forceinline__ float dot_row_dispatch(
         size_t row_bytes = (size_t)(cols / Q8_BLOCK_SIZE) * Q8_BLOCK_BYTES;
         const uint8_t* w = ((const uint8_t*)base_ptr) + row_idx * row_bytes;
         return dot_row_q8_0(w, x, cols, smem);
+    } else if (mode == MODE_I2_S_DP4A) {
+        size_t row_uints = (size_t)(cols / 16);
+        const uint32_t* w = ((const uint32_t*)base_ptr) + row_idx * row_uints;
+        return dot_row_i2_s_dp4a(w, (const int32_t*)x_q8, cols, scale * x_q8_scale, smem);
     } else {
         size_t row_uints = (size_t)(cols / 16);
         const uint32_t* w = ((const uint32_t*)base_ptr) + row_idx * row_uints;
@@ -430,6 +501,8 @@ void k_persistent_megakernel(
     float* __restrict__ act_x,
     float* __restrict__ act_norm,
     float* __restrict__ act_h,
+    int8_t* __restrict__ act_q8,
+    float* __restrict__ act_q8_scale,
     float* __restrict__ logits,
     float* __restrict__ scratch_scalar,
     int* __restrict__ cur_tok_dev,
@@ -493,14 +566,37 @@ void k_persistent_megakernel(
             }
             grid.sync();
 
+            // 2a-q. Quantizacao dinamica de ativacoes para W1.58A8 (__dp4a)
+            float xq_scale = 0.0f;
+            if (mode == MODE_I2_S_DP4A) {
+                if (bid == 0) {
+                    float amax = 0.0f;
+                    for (int i = tid; i < MEGA_DIM; i += BLOCK_SIZE) {
+                        float av = fabsf(act_norm[i]);
+                        if (av > amax) amax = av;
+                    }
+                    float max_val = block_reduce_max(amax, smem);
+                    if (tid == 0) {
+                        act_q8_scale[0] = (max_val > 0.0f) ? (max_val / 127.0f) : 0.0f;
+                    }
+                }
+                grid.sync();
+                xq_scale = *(volatile const float*)act_q8_scale;
+                float inv_s = (xq_scale > 0.0f) ? (1.0f / xq_scale) : 0.0f;
+                for (int i = bid * BLOCK_SIZE + tid; i < MEGA_DIM; i += gsz * BLOCK_SIZE) {
+                    act_q8[i] = quant_i8_sym_round(act_norm[i] * inv_s);
+                }
+                grid.sync();
+            }
+
             // 2b. Gate + Up + SwiGLU
             const uint8_t* wg_l = ((const uint8_t*)w_gate) + (size_t)l * gate_layer_bytes;
             const uint8_t* wu_l = ((const uint8_t*)w_up) + (size_t)l * gate_layer_bytes;
             float sc_g = tensor_scales[l * 3 + 0];
             float sc_u = tensor_scales[l * 3 + 1];
             for (int r = bid; r < MEGA_HIDDEN; r += gsz) {
-                float g = dot_row_dispatch(mode, wg_l, (size_t)r, MEGA_DIM, sc_g, act_norm, smem);
-                float u = dot_row_dispatch(mode, wu_l, (size_t)r, MEGA_DIM, sc_u, act_norm, smem);
+                float g = dot_row_dispatch(mode, wg_l, (size_t)r, MEGA_DIM, sc_g, act_norm, act_q8, xq_scale, smem);
+                float u = dot_row_dispatch(mode, wu_l, (size_t)r, MEGA_DIM, sc_u, act_norm, act_q8, xq_scale, smem);
                 if (tid == 0) {
                     float silu = g / (1.0f + expf(-g));
                     act_h[r] = silu * u;
@@ -508,11 +604,32 @@ void k_persistent_megakernel(
             }
             grid.sync();
 
+            if (mode == MODE_I2_S_DP4A) {
+                if (bid == 0) {
+                    float amax = 0.0f;
+                    for (int i = tid; i < MEGA_HIDDEN; i += BLOCK_SIZE) {
+                        float av = fabsf(act_h[i]);
+                        if (av > amax) amax = av;
+                    }
+                    float max_val = block_reduce_max(amax, smem);
+                    if (tid == 0) {
+                        act_q8_scale[0] = (max_val > 0.0f) ? (max_val / 127.0f) : 0.0f;
+                    }
+                }
+                grid.sync();
+                xq_scale = *(volatile const float*)act_q8_scale;
+                float inv_s = (xq_scale > 0.0f) ? (1.0f / xq_scale) : 0.0f;
+                for (int i = bid * BLOCK_SIZE + tid; i < MEGA_HIDDEN; i += gsz * BLOCK_SIZE) {
+                    act_q8[i] = quant_i8_sym_round(act_h[i] * inv_s);
+                }
+                grid.sync();
+            }
+
             // 2c. Down + Residual
             const uint8_t* wd_l = ((const uint8_t*)w_down) + (size_t)l * down_layer_bytes;
             float sc_d = tensor_scales[l * 3 + 2];
             for (int r = bid; r < MEGA_DIM; r += gsz) {
-                float d = dot_row_dispatch(mode, wd_l, (size_t)r, MEGA_HIDDEN, sc_d, act_h, smem);
+                float d = dot_row_dispatch(mode, wd_l, (size_t)r, MEGA_HIDDEN, sc_d, act_h, act_q8, xq_scale, smem);
                 if (tid == 0) {
                     act_x[r] += d;
                 }
@@ -540,10 +657,32 @@ void k_persistent_megakernel(
         }
         grid.sync();
 
+        float lm_xq_scale = 0.0f;
+        if (mode == MODE_I2_S_DP4A) {
+            if (bid == 0) {
+                float amax = 0.0f;
+                for (int i = tid; i < MEGA_DIM; i += BLOCK_SIZE) {
+                    float av = fabsf(act_norm[i]);
+                    if (av > amax) amax = av;
+                }
+                float max_val = block_reduce_max(amax, smem);
+                if (tid == 0) {
+                    act_q8_scale[0] = (max_val > 0.0f) ? (max_val / 127.0f) : 0.0f;
+                }
+            }
+            grid.sync();
+            lm_xq_scale = *(volatile const float*)act_q8_scale;
+            float inv_s = (lm_xq_scale > 0.0f) ? (1.0f / lm_xq_scale) : 0.0f;
+            for (int i = bid * BLOCK_SIZE + tid; i < MEGA_DIM; i += gsz * BLOCK_SIZE) {
+                act_q8[i] = quant_i8_sym_round(act_norm[i] * inv_s);
+            }
+            grid.sync();
+        }
+
         // 4. LM Head
         float sc_lm = tensor_scales[MEGA_LAYERS * 3];
         for (int v = bid; v < MEGA_VOCAB; v += gsz) {
-            float val = dot_row_dispatch(mode, w_lm, (size_t)v, MEGA_DIM, sc_lm, act_norm, smem);
+            float val = dot_row_dispatch(mode, w_lm, (size_t)v, MEGA_DIM, sc_lm, act_norm, act_q8, lm_xq_scale, smem);
             if (tid == 0) {
                 logits[v] = val;
             }
@@ -646,6 +785,67 @@ __global__ void k_bw_i2_s(const uint32_t* __restrict__ w, const float* __restric
     __shared__ float smem[BLOCK_SIZE];
     float s = dot_row_i2_s(w + (size_t)r * row_u, x, cols, scale, smem);
     if (threadIdx.x == 0) y[r] = s;
+}
+
+// 1 warp = 1 linha (8 linhas por bloco), x_q8 (8 KB) em shared memory, 4 trits por __dp4a
+__global__ void k_bw_i2_s_dp4a(
+    const uint32_t* __restrict__ w,
+    const int32_t* __restrict__ x_q8_i32,
+    float combined_scale,
+    float* __restrict__ y,
+    int rows,
+    int cols
+) {
+    __shared__ int32_t sx4[2048]; // suporta cols <= 8192 (8192 bytes int8)
+    int n_i32 = cols / 4;
+    for (int i = (int)threadIdx.x; i < n_i32; i += BLOCK_SIZE) {
+        sx4[i] = x_q8_i32[i];
+    }
+    __syncthreads();
+
+    int wid = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int r = (int)blockIdx.x * 8 + wid;
+    if (r >= rows) return;
+
+    const uint4* w4 = (const uint4*)(w + (size_t)r * (size_t)(cols / 16));
+    int n4 = cols / 64;
+    int acc = 0;
+    for (int i = lane; i < n4; i += 32) {
+        uint4 v = w4[i];
+        int xb = i * 16;
+        uint32_t p0 = v.x;
+        acc = __dp4a(unpack_4trits_i8x4(p0 & 0xFFu), sx4[xb + 0], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p0 >> 8) & 0xFFu), sx4[xb + 1], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p0 >> 16) & 0xFFu), sx4[xb + 2], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p0 >> 24) & 0xFFu), sx4[xb + 3], acc);
+
+        uint32_t p1 = v.y;
+        acc = __dp4a(unpack_4trits_i8x4(p1 & 0xFFu), sx4[xb + 4], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p1 >> 8) & 0xFFu), sx4[xb + 5], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p1 >> 16) & 0xFFu), sx4[xb + 6], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p1 >> 24) & 0xFFu), sx4[xb + 7], acc);
+
+        uint32_t p2 = v.z;
+        acc = __dp4a(unpack_4trits_i8x4(p2 & 0xFFu), sx4[xb + 8], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p2 >> 8) & 0xFFu), sx4[xb + 9], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p2 >> 16) & 0xFFu), sx4[xb + 10], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p2 >> 24) & 0xFFu), sx4[xb + 11], acc);
+
+        uint32_t p3 = v.w;
+        acc = __dp4a(unpack_4trits_i8x4(p3 & 0xFFu), sx4[xb + 12], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p3 >> 8) & 0xFFu), sx4[xb + 13], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p3 >> 16) & 0xFFu), sx4[xb + 14], acc);
+        acc = __dp4a(unpack_4trits_i8x4((p3 >> 24) & 0xFFu), sx4[xb + 15], acc);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) {
+        y[r] = (float)acc * combined_scale;
+    }
 }
 
 // ============================================================================
@@ -976,7 +1176,7 @@ int gpu_run_persistent_megakernel(
 ) {
     if (!out || !embd || !rms_w || !out_norm_w || !w_gate || !w_up || !w_down || !w_lm ||
         !tensor_scales || !out_tokens || !out_last_logits) return -1;
-    if (mode < MODE_FP32 || mode > MODE_I2_S || steps <= 0) return -1;
+    if (mode < MODE_FP32 || mode > MODE_I2_S_DP4A || steps <= 0) return -1;
 
     memset(out, 0, sizeof(MegaRunResult));
     out->mode = mode;
@@ -1010,6 +1210,8 @@ int gpu_run_persistent_megakernel(
     float *d_embd = NULL, *d_rms = NULL, *d_out_norm = NULL, *d_scales = NULL;
     void *d_gate = NULL, *d_up = NULL, *d_down = NULL, *d_lm = NULL;
     float *d_act_x = NULL, *d_act_norm = NULL, *d_act_h = NULL, *d_logits = NULL, *d_scratch = NULL;
+    int8_t *d_act_q8 = NULL;
+    float *d_act_q8_scale = NULL;
     int *d_cur_tok = NULL, *d_hist = NULL;
     cudaEvent_t ev_start = NULL, ev_stop = NULL;
     int rc = -1;
@@ -1027,6 +1229,8 @@ int gpu_run_persistent_megakernel(
     CUDA_CHECK(cudaMalloc(&d_act_x, (size_t)MEGA_DIM * sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_act_norm, (size_t)MEGA_DIM * sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_act_h, (size_t)MEGA_HIDDEN * sizeof(float)), out->last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMalloc(&d_act_q8, (size_t)((MEGA_HIDDEN > MEGA_DIM) ? MEGA_HIDDEN : MEGA_DIM) * sizeof(int8_t)), out->last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMalloc(&d_act_q8_scale, sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_logits, (size_t)MEGA_VOCAB * sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_scratch, sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_cur_tok, sizeof(int)), out->last_cuda_error, cleanup);
@@ -1051,7 +1255,9 @@ int gpu_run_persistent_megakernel(
             &d_embd, &d_rms, &d_out_norm,
             &d_gate, &d_up, &d_down, &d_lm,
             &d_scales,
-            &d_act_x, &d_act_norm, &d_act_h, &d_logits,
+            &d_act_x, &d_act_norm, &d_act_h,
+            &d_act_q8, &d_act_q8_scale,
+            &d_logits,
             &d_scratch, &d_cur_tok, &d_hist
         };
         dim3 grid((unsigned int)num_blocks);
@@ -1098,6 +1304,8 @@ cleanup:
     if (d_act_x) cudaFree(d_act_x);
     if (d_act_norm) cudaFree(d_act_norm);
     if (d_act_h) cudaFree(d_act_h);
+    if (d_act_q8) cudaFree(d_act_q8);
+    if (d_act_q8_scale) cudaFree(d_act_q8_scale);
     if (d_logits) cudaFree(d_logits);
     if (d_scratch) cudaFree(d_scratch);
     if (d_cur_tok) cudaFree(d_cur_tok);
@@ -1135,6 +1343,7 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
 
     uint64_t seed = 0xBEEF12345678ULL;
     float* h_x = (float*)malloc((size_t)cols * sizeof(float));
+    int8_t* h_x_q8 = (int8_t*)malloc((size_t)cols * sizeof(int8_t));
     float* h_ref_y = (float*)malloc((size_t)rows * sizeof(float));
     float* h_cur_y = (float*)malloc((size_t)rows * sizeof(float));
     float* h_fp32 = (float*)malloc(n_weights * sizeof(float));
@@ -1146,16 +1355,28 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
     double* samples = (double*)calloc((size_t)repeats, sizeof(double));
 
     const float i2s_scale = 0.6666667f;
+    float x_amax = 0.0f;
+    float x_q8_scale = 0.0f;
+    float x_inv_s = 0.0f;
     float* d_x = NULL;
+    int8_t* d_x_q8 = NULL;
     float* d_y = NULL;
     cudaEvent_t ev_start = NULL, ev_stop = NULL;
     int rc = -1;
 
-    memset(out_entries, 0, 4 * sizeof(BitwidthEntry));
-    if (!h_x || !h_ref_y || !h_cur_y || !h_fp32 || !h_fp16 || !h_q8 || !h_i2s || !samples) goto cleanup;
+    memset(out_entries, 0, BW_NUM_FMTS * sizeof(BitwidthEntry));
+    if (!h_x || !h_x_q8 || !h_ref_y || !h_cur_y || !h_fp32 || !h_fp16 || !h_q8 || !h_i2s || !samples) goto cleanup;
 
     for (int i = 0; i < cols; ++i) {
-        h_x[i] = ((float)(bw_rng(&seed) & 0xFFFFu) / 32768.0f) - 1.0f;
+        float vx = ((float)(bw_rng(&seed) & 0xFFFFu) / 32768.0f) - 1.0f;
+        h_x[i] = vx;
+        float av = fabsf(vx);
+        if (av > x_amax) x_amax = av;
+    }
+    x_q8_scale = (x_amax > 0.0f) ? (x_amax / 127.0f) : 0.0f;
+    x_inv_s = (x_q8_scale > 0.0f) ? (1.0f / x_q8_scale) : 0.0f;
+    for (int i = 0; i < cols; ++i) {
+        h_x_q8[i] = quant_i8_sym_round(h_x[i] * x_inv_s);
     }
     for (size_t i = 0; i < n_weights; ++i) {
         float v = ((float)(bw_rng(&seed) & 0xFFFFu) / 32768.0f) - 1.0f;
@@ -1196,12 +1417,14 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
     }
 
     CUDA_CHECK(cudaMalloc(&d_x, (size_t)cols * sizeof(float)), out_entries[0].last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMalloc(&d_x_q8, (size_t)cols * sizeof(int8_t)), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_y, (size_t)rows * sizeof(float)), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice), out_entries[0].last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMemcpy(d_x_q8, h_x_q8, (size_t)cols * sizeof(int8_t), cudaMemcpyHostToDevice), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaEventCreate(&ev_start), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaEventCreate(&ev_stop), out_entries[0].last_cuda_error, cleanup);
 
-    for (int fmt = 0; fmt < 4; ++fmt) {
+    for (int fmt = 0; fmt < BW_NUM_FMTS; ++fmt) {
         BitwidthEntry* e = &out_entries[fmt];
         memset(e, 0, sizeof(BitwidthEntry));
         e->format = fmt;
@@ -1234,7 +1457,8 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
         if (fmt == BW_FP32) k_bw_fp32<<<rows, BLOCK_SIZE>>>((const float*)d_bufs[0], d_x, d_y, rows, cols);
         else if (fmt == BW_FP16) k_bw_fp16<<<rows, BLOCK_SIZE>>>((const uint16_t*)d_bufs[0], d_x, d_y, rows, cols);
         else if (fmt == BW_Q8_0) k_bw_q8_0<<<rows, BLOCK_SIZE>>>((const uint8_t*)d_bufs[0], d_x, d_y, rows, cols);
-        else k_bw_i2_s<<<rows, BLOCK_SIZE>>>((const uint32_t*)d_bufs[0], d_x, d_y, rows, cols, i2s_scale);
+        else if (fmt == BW_I2_S) k_bw_i2_s<<<rows, BLOCK_SIZE>>>((const uint32_t*)d_bufs[0], d_x, d_y, rows, cols, i2s_scale);
+        else k_bw_i2_s_dp4a<<<rows / 8, BLOCK_SIZE>>>((const uint32_t*)d_bufs[0], (const int32_t*)d_x_q8, i2s_scale * x_q8_scale, d_y, rows, cols);
         CUDA_CHECK(cudaGetLastError(), e->last_cuda_error, fmt_cleanup);
         CUDA_CHECK(cudaDeviceSynchronize(), e->last_cuda_error, fmt_cleanup);
 
@@ -1258,7 +1482,8 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
             if (fmt == BW_FP32) k_bw_fp32<<<rows, BLOCK_SIZE>>>((const float*)d_bufs[bi], d_x, d_y, rows, cols);
             else if (fmt == BW_FP16) k_bw_fp16<<<rows, BLOCK_SIZE>>>((const uint16_t*)d_bufs[bi], d_x, d_y, rows, cols);
             else if (fmt == BW_Q8_0) k_bw_q8_0<<<rows, BLOCK_SIZE>>>((const uint8_t*)d_bufs[bi], d_x, d_y, rows, cols);
-            else k_bw_i2_s<<<rows, BLOCK_SIZE>>>((const uint32_t*)d_bufs[bi], d_x, d_y, rows, cols, i2s_scale);
+            else if (fmt == BW_I2_S) k_bw_i2_s<<<rows, BLOCK_SIZE>>>((const uint32_t*)d_bufs[bi], d_x, d_y, rows, cols, i2s_scale);
+            else k_bw_i2_s_dp4a<<<rows / 8, BLOCK_SIZE>>>((const uint32_t*)d_bufs[bi], (const int32_t*)d_x_q8, i2s_scale * x_q8_scale, d_y, rows, cols);
             CUDA_CHECK(cudaEventRecord(ev_stop, 0), e->last_cuda_error, fmt_cleanup);
             CUDA_CHECK(cudaEventSynchronize(ev_stop), e->last_cuda_error, fmt_cleanup);
             CUDA_CHECK(cudaGetLastError(), e->last_cuda_error, fmt_cleanup);
@@ -1295,8 +1520,10 @@ cleanup:
     if (ev_start) cudaEventDestroy(ev_start);
     if (ev_stop) cudaEventDestroy(ev_stop);
     if (d_x) cudaFree(d_x);
+    if (d_x_q8) cudaFree(d_x_q8);
     if (d_y) cudaFree(d_y);
     free(h_x);
+    free(h_x_q8);
     free(h_ref_y);
     free(h_cur_y);
     free(h_fp32);

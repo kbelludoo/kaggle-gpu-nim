@@ -89,38 +89,40 @@ nim c -d:release --mm:orc -o:build/gpu_resident_runner.exe resident/gpu_resident
 .\build\gpu_resident_runner.exe --self-test-cpu --out trabalho/self_test_cpu.json
 ```
 
-### Resultados reais medidos no Kaggle (`Tesla T4`, `sm_75`, CUDA 13.0, Driver `580.178.04`, v4 — kernels ternário `I2_S` e `Q8_0` warp-coalesced)
+### Resultados reais medidos no Kaggle (`Tesla T4`, `sm_75`, CUDA 13.0, Driver `580.178.04`, **Nim `2.4.4`**, v5 — foco ternário 1,58-bit `I2_S_DP4A`)
 
-Execução `kaggle_gpu.exe run` E2E concluída em `54 s` (`RUN_RC=0`, `0` warnings `nvcc`, `status: "PASS"` em `kaggle_out/resident_v4/metrics_resident.json`):
-- **Binários Linux remotos:** `resident_target = 292.856 bytes` (`286,0 KB`) · `libgpu_resident.so = 212.136 bytes` (`207,2 KB`)
-- **Ocupação cooperativa:** `barrier_max_blocks_per_sm = 4` · `mega_max_blocks_per_sm = 3` (subiu de `2` para `3` após otimização warp-shuffle)
+Execução `kaggle_gpu.exe run` E2E concluída com `V5_RC=0`, `0` warnings `nvcc`, `status: "PASS"` em `kaggle_out/resident_v5/metrics_resident.json`:
+- **Binários Linux remotos (`Nim 2.4.4`):** `resident_target = 291.776 bytes` (`284,9 KB`) · `libgpu_resident.so = 278.288 bytes` (`271,8 KB`)
+- **Ocupação cooperativa:** `barrier_max_blocks_per_sm = 4` · `mega_max_blocks_per_sm = 3`
 
-| Prova | Configuração | Métricas medidas (v4) | Ganho vs v3 | Paridade / Verificação |
+| Prova | Configuração | Métricas medidas (v5) | Vs FP32 / v3 | Paridade / Verificação |
 | :--- | :--- | :--- | :---: | :--- |
-| **Prova 1 — Barreira Cooperativa** | `80 × 256`, `1000` `grid.sync()` × `20` reps | média `2.242 us` · mín `2.235 us` · P99/máx `2.255 us` | `1.21×` | `20/20` passes, `80/80` blocos, `cuda_err=0` |
-| **Prova 2 — Megakernel FP32** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | `9.701 ms` · **`3298.47 tok/s`** | `1.78×` | `32/32` exato, `top1=true`, `L_inf=1.258e-6`, `cos=0.999999999999934`, `nan_inf=0` |
-| **Prova 2 — Megakernel Q8_0** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | `15.685 ms` · **`2040.21 tok/s`** | `2.33×` | `32/32` exato, `top1=true`, `L_inf=1.095e-6`, `cos=0.999999999999941`, `nan_inf=0` |
-| **Prova 2 — Megakernel I2_S (ternário 1,58-bit)** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | `13.313 ms` · **`2403.67 tok/s`** | `1.61×` | `32/32` exato, `top1=true`, `L_inf=8.204e-7`, `cos=0.999999999999940`, `nan_inf=0` |
-| **Sub-prova 2B — Streaming FP32** | `8192×8192`, pool `536.9 MB`, `10` reps | avg `1004.2 us` · P99 `1007.3 us` · **`267.3 GB/s`** (`66.8 GW/s`, `1.00×`) | — | `quant_cos_vs_fp32=1.000000`, `nan_inf=0` |
-| **Sub-prova 2B — Streaming FP16** | `8192×8192`, pool `402.7 MB`, `10` reps | avg `559.6 us` · P99 `563.6 us` · **`239.8 GB/s`** (`119.9 GW/s`, `1.79×`) | `1.12×` | `quant_cos_vs_fp32=1.000000`, `nan_inf=0` |
-| **Sub-prova 2B — Streaming Q8_0** | `8192×8192`, pool `285.2 MB`, `10` reps | avg `2073.2 us` · P99 `2099.2 us` · **`34.4 GB/s`** (`32.4 GW/s`, `0.48×`) | **`2.86×`** | `quant_cos_vs_fp32=0.999993`, `nan_inf=0` |
-| **Sub-prova 2B — Streaming I2_S (ternário 1,58-bit)** | `8192×8192`, pool `268.4 MB`, `10` reps | avg `597.2 us` · P99 `602.4 us` · **`28.1 GB/s`** (`112.4 GW/s`, **`1.68×` vs FP32**) | **`5.46×`** | `quant_cos_vs_fp32=0.943355`*, `nan_inf=0` |
-| **Prova 3 — Supervisor Ring-Buffer** | **`1 launch`**, `16` cmds (`6 i2s + 4 vec + 5 dec + 1 halt`) | `gpu_ms=0.1719 ms` · `16` ciclos | — | `halted_cleanly=true`, `journal L_inf=1.258e-7`, `nan_inf=0` |
+| **Prova 1 — Barreira Cooperativa** | `80 × 256`, `1000` `grid.sync()` × `20` reps | média `2.320 us` · P99/máx `2.330 us` | — | `20/20` passes, `80/80` blocos, `cuda_err=0` |
+| **Prova 2 — Megakernel FP32** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | `9.975 ms` · `3208.15 tok/s` | `1.00×` | `32/32`, `top1=true`, `L_inf=1.258e-6`, `cos=0.999999999999934`, `nan_inf=0` |
+| **Prova 2 — Megakernel Q8_0** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | `15.719 ms` · `2035.74 tok/s` | `0.63×` | `32/32`, `top1=true`, `L_inf=1.095e-6`, `cos=0.999999999999941`, `nan_inf=0` |
+| **Prova 2 — Megakernel I2_S (FP32 act)** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | `13.806 ms` · `2317.78 tok/s` | `0.72×` | `32/32`, `top1=true`, `L_inf=8.204e-7`, `cos=0.999999999999940`, `nan_inf=0` |
+| **Prova 2 — Megakernel `I2_S_DP4A` (W1.58A8)** | `4 camadas`, `120 blocos`, `32 steps`, **`1 launch`** | **`9.892 ms`** · **`3234.97 tok/s`** | **`1.01×`** | **`32/32`, `top1=true`, `L_inf=2.383e-7`, `cos=0.999999999999997`, `nan_inf=0`** |
+| **Sub-prova 2B — Streaming FP32** | `8192×8192`, pool `536.9 MB`, `10` reps | avg `1005.4 us` · P99 `1013.8 us` · `267.0 GB/s` (`66.8 GW/s`) | `1.00×` | `quant_cos_vs_fp32=1.000000`, `nan_inf=0` |
+| **Sub-prova 2B — Streaming FP16** | `8192×8192`, pool `402.7 MB`, `10` reps | avg `631.9 us` · P99 `636.6 us` · `212.4 GB/s` (`106.2 GW/s`) | `1.59×` | `quant_cos_vs_fp32=1.000000`, `nan_inf=0` |
+| **Sub-prova 2B — Streaming Q8_0** | `8192×8192`, pool `285.2 MB`, `10` reps | avg `1839.0 us` · P99 `1846.0 us` · `38.8 GB/s` (`36.5 GW/s`) | `0.55×` | `quant_cos_vs_fp32=0.999993`, `nan_inf=0` |
+| **Sub-prova 2B — Streaming I2_S (FP32 act)** | `8192×8192`, pool `268.4 MB`, `10` reps | avg `481.8 us` · P99 `486.3 us` · `34.8 GB/s` (`139.3 GW/s`) | `2.09×` | `quant_cos_vs_fp32=0.943355`*, `nan_inf=0` |
+| **Sub-prova 2B — Streaming `I2_S_DP4A` (W1.58A8)** | `8192×8192`, pool `268.4 MB`, `10` reps, `x_q8` em SMEM | **avg `119.8 us` · P99/máx `125.4 us` · `140.0 GB/s` (`559.9 GW/s`)** | **`8.39×`** (`27.2×` vs v3) | `quant_cos_vs_fp32=0.943349`*, `nan_inf=0` |
+| **Prova 3 — Supervisor Ring-Buffer** | **`1 launch`**, `16` cmds (`6 i2s + 4 vec + 5 dec + 1 halt`) | `gpu_ms=0.1864 ms` · `16` ciclos | — | `halted_cleanly=true`, `journal L_inf=1.258e-7`, `nan_inf=0` |
 
-*\*Nota: na Sub-prova 2B, `quant_cos_vs_fp32` mede a fidelidade de quantização ternária/int8 contra os pesos FP32 contínuos (`0.943355` em `I2_S` é esperado para ternário 1,58-bit); a paridade numérica GPU vs oráculo CPU `float64` do mesmo formato é verificada na Prova 2 (`cos >= 0.999999999999934`, `L_inf <= 1.258e-6`).*
+*\*Nota: na Sub-prova 2B, `quant_cos_vs_fp32` mede a fidelidade de quantização ternária/int8 contra os pesos FP32 contínuos (`0.943349` em `I2_S_DP4A` é esperado para ternário 1,58-bit e praticamente idêntico aos `0.943355` de `I2_S` com ativação FP32); a paridade numérica GPU vs oráculo CPU `float64` do mesmo formato é verificada na Prova 2 (`L_inf=2.383e-7`, `cos=0.999999999999997`).*
 
 ### Probe factual `NvidiaTeslaP100` (`sm_60`) no Kaggle
 - Um push privado com `--machine-shape NvidiaTeslaP100` (`kbelludoo2/gpu-resident-p100-probe`) foi aceito pela API (`version=1`), porém o Kaggle **alocou `Tesla T4` (`CC 7.5`, `40 SMs`)** — confirmando a indisponibilidade/descontinuação da P100 neste runtime.
-- `nvcc --list-gpu-arch` (CUDA `13.0` do container Kaggle) lista somente: `compute_75`, `compute_80`, `compute_86`, `compute_87`, `compute_88`, `compute_89`, `compute_90`, `compute_100`, `compute_103`, `compute_110`, `compute_120`, `compute_121` (**`sm_60` foi removido do CUDA 13.0**).
-- Nessa segunda T4 independente (`p100_probe`), `I2_S` (ternário) atingiu **`554.0 us` (`30.3 GB/s`, `121.1 GW/s`, `1.80×` vs FP32)** e `Q8_0` **`1981.7 us` (`36.0 GB/s`, `33.9 GW/s`)**, com `status: "PASS"` e `0` warnings.
+- `nvcc --list-gpu-arch` (CUDA `13.0` do container Kaggle) lista somente: `compute_75` a `compute_121` (**`sm_60` foi removido do CUDA 13.0**).
+- `__dp4a` usado em `I2_S_DP4A` requer arquitetura **`sm_61+`** (ex.: `sm_75` T4, `sm_86`/`sm_89`).
 
 ### Limites conhecidos
-- A GPU `P100 (sm_60)` não pôde ser testada fisicamente porque o runtime Kaggle atual aloca `Tesla T4 (sm_75)` mesmo com `--machine-shape NvidiaTeslaP100` e o CUDA `13.0` não suporta mais `compute_60`.
-- Os pesos `I2_S` ternários usam leitura warp-coalesced + `__shfl_sync` sem multiplicação (`112–121 GW/s` em T4, `1.68–1.80×` mais rápido que `FP32`); `Q8_0` ainda usa `int8 -> float` sem `dp4a` (`34–36 GB/s`).
+- A GPU `P100 (sm_60)` não é alocada pelo runtime Kaggle atual e não é suportada pelo CUDA `13.0` nem por `__dp4a`.
+- Apenas o bootstrap mínimo enviado dentro de `POST /kernels/push` usa `language: "python"` (exigência da Kaggle REST API v1, que aceita apenas `"python"` ou `"r"`). Todo o CLI, suíte de testes (`24/24` + `7/7`), validação SHA-256/base64 e runner GPU são **100% Nim puro** (portáveis entre Windows e Linux).
 
 ## Testes
 
-Suíte de caixa-preta (24 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 24 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim

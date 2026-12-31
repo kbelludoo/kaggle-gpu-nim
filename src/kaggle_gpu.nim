@@ -18,7 +18,7 @@ const
   DefaultBranch = "main"
   DefaultTarget = "tests/test_cuda.nim"
   DefaultArch = "sm_75"
-  DefaultNimVersion = "2.2.4"
+  DefaultNimVersion = "2.4.4"
   DefaultTimeoutSec = 30
   DefaultPollIntervalSec = 10
   DefaultMaxWaitSec = 3600
@@ -943,7 +943,7 @@ Opções principais:
   --cu arquivo.cu             Arquivo CUDA relativo ao bundle (padrão: gpu_resident_kernels.cu)
   --args "..."                Argumentos passados ao binário compilado
   --arch sm_75|auto           Arquitetura CUDA para nvcc (padrão: sm_75; use auto na GPU)
-  --nim-version 2.2.4         Versão do Nim baixada no container
+  --nim-version 2.4.4         Versão do Nim baixada no container
   --save-glob "*.tnim"        Glob extra salvo em /kaggle/working (repetível)
   --dataset owner/ds          Dataset Kaggle anexado (repetível)
   --competition nome          Competição anexada (repetível)

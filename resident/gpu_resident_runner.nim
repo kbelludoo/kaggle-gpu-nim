@@ -15,6 +15,7 @@ const
   ModeFp32 = 0
   ModeQ8_0 = 1
   ModeI2_S = 2
+  ModeI2_S_Dp4a = 3
 
   Q8BlockSize = 32
   Q8BlockBytes = 34
@@ -393,6 +394,51 @@ proc dotRowFp64(
         acc += w * x[xBase + j]
     return acc * scale
 
+proc quantI8SymRound(v: float64): int8 {.inline.} =
+  let r = if v >= 0.0: floor(v + 0.5) else: ceil(v - 0.5)
+  var q = r.int
+  if q > 127: q = 127
+  if q < -127: q = -127
+  q.int8
+
+proc unpack4TritsI8x4Nim(b: uint32): uint32 {.inline.} =
+  let pos = ((b and 0x55'u32) * 0x00041041'u32) and 0x01010101'u32
+  let neg = (((b shr 1) and 0x55'u32) * 0x00041041'u32) and 0x01010101'u32
+  let cleanPos = pos and (not neg)
+  let cleanNeg = neg and (not pos)
+  cleanPos or (cleanNeg * 0xFF'u32)
+
+proc quantizeVecI8(src: openArray[float64], dst: var seq[int8]): float64 =
+  var amax = 0.0
+  for v in src:
+    let av = abs(v)
+    if av > amax: amax = av
+  let scale = if amax > 0.0: (amax.float32 / 127.0f).float64 else: 0.0
+  let invS = if scale > 0.0: (1.0f / scale.float32).float64 else: 0.0
+  for i in 0 ..< src.len:
+    let vf = src[i].float32 * invS.float32
+    dst[i] = quantI8SymRound(vf.float64)
+  scale
+
+proc dotRowI2sDp4aOracle(
+  wI2: openArray[uint32],
+  rowIdx, cols: int,
+  wScale: float64,
+  xQ8: openArray[int8],
+  xScale: float64
+): float64 =
+  let rowUints = cols div 16
+  let rOff = rowIdx * rowUints
+  var acc: int64 = 0
+  for u in 0 ..< rowUints:
+    let p = wI2[rOff + u]
+    let xBase = u * 16
+    for j in 0 ..< 16:
+      let code = (p shr (j * 2)) and 3'u32
+      let w = if code == 1'u32: 1'i64 elif code == 2'u32: -1'i64 else: 0'i64
+      acc += w * xQ8[xBase + j].int64
+  acc.float64 * (wScale.float32 * xScale.float32).float64
+
 proc runOracleMegakernelFp64(
   mb: MegaBuffers,
   mode, steps, startToken: int
@@ -402,6 +448,8 @@ proc runOracleMegakernelFp64(
   var x = newSeq[float64](MegaDim)
   var xNorm = newSeq[float64](MegaDim)
   var h = newSeq[float64](MegaHidden)
+  var xQ8Dim = newSeq[int8](MegaDim)
+  var xQ8Hid = newSeq[int8](MegaHidden)
   var curTok = startToken
 
   for s in 0 ..< steps:
@@ -419,19 +467,35 @@ proc runOracleMegakernelFp64(
       for i in 0 ..< MegaDim:
         xNorm[i] = x[i] * invRms * mb.rmsW[rwOff + i].float64
 
+      var xqScale = 0.0
+      if mode == ModeI2_S_Dp4a:
+        xqScale = quantizeVecI8(xNorm, xQ8Dim)
+
       let gateRowBase = l * MegaHidden
       let scG = mb.scales[l * 3 + 0].float64
       let scU = mb.scales[l * 3 + 1].float64
       for r in 0 ..< MegaHidden:
-        let g = dotRowFp64(mode, mb.gateF32, mb.gateQ8, mb.gateI2, gateRowBase + r, MegaDim, scG, xNorm)
-        let u = dotRowFp64(mode, mb.upF32, mb.upQ8, mb.upI2, gateRowBase + r, MegaDim, scU, xNorm)
+        let g = if mode == ModeI2_S_Dp4a:
+                  dotRowI2sDp4aOracle(mb.gateI2, gateRowBase + r, MegaDim, scG, xQ8Dim, xqScale)
+                else:
+                  dotRowFp64(mode, mb.gateF32, mb.gateQ8, mb.gateI2, gateRowBase + r, MegaDim, scG, xNorm)
+        let u = if mode == ModeI2_S_Dp4a:
+                  dotRowI2sDp4aOracle(mb.upI2, gateRowBase + r, MegaDim, scU, xQ8Dim, xqScale)
+                else:
+                  dotRowFp64(mode, mb.upF32, mb.upQ8, mb.upI2, gateRowBase + r, MegaDim, scU, xNorm)
         let silu = g / (1.0 + exp(-g))
         h[r] = silu * u
+
+      if mode == ModeI2_S_Dp4a:
+        xqScale = quantizeVecI8(h, xQ8Hid)
 
       let downRowBase = l * MegaDim
       let scD = mb.scales[l * 3 + 2].float64
       for r in 0 ..< MegaDim:
-        let d = dotRowFp64(mode, mb.downF32, mb.downQ8, mb.downI2, downRowBase + r, MegaHidden, scD, h)
+        let d = if mode == ModeI2_S_Dp4a:
+                  dotRowI2sDp4aOracle(mb.downI2, downRowBase + r, MegaHidden, scD, xQ8Hid, xqScale)
+                else:
+                  dotRowFp64(mode, mb.downF32, mb.downQ8, mb.downI2, downRowBase + r, MegaHidden, scD, h)
         x[r] += d
 
     var ss = 0.0
@@ -441,11 +505,18 @@ proc runOracleMegakernelFp64(
     for i in 0 ..< MegaDim:
       xNorm[i] = x[i] * finalInvRms * mb.outNormW[i].float64
 
+    var lmXqScale = 0.0
+    if mode == ModeI2_S_Dp4a:
+      lmXqScale = quantizeVecI8(xNorm, xQ8Dim)
+
     let scLm = mb.scales[MegaLayers * 3].float64
     var bestVal = -1e300
     var bestIdx = 0
     for v in 0 ..< MegaVocab:
-      let lv = dotRowFp64(mode, mb.lmF32, mb.lmQ8, mb.lmI2, v, MegaDim, scLm, xNorm)
+      let lv = if mode == ModeI2_S_Dp4a:
+                 dotRowI2sDp4aOracle(mb.lmI2, v, MegaDim, scLm, xQ8Dim, lmXqScale)
+               else:
+                 dotRowFp64(mode, mb.lmF32, mb.lmQ8, mb.lmI2, v, MegaDim, scLm, xNorm)
       result.lastLogits[v] = lv
       if lv > bestVal or (lv == bestVal and v < bestIdx):
         bestVal = lv
@@ -586,6 +657,7 @@ proc modeName(m: int): string =
   of ModeFp32: "FP32"
   of ModeQ8_0: "Q8_0"
   of ModeI2_S: "I2_S"
+  of ModeI2_S_Dp4a: "I2_S_DP4A"
   else: "UNKNOWN"
 
 proc bwFormatName(f: int): string =
@@ -594,6 +666,7 @@ proc bwFormatName(f: int): string =
   of 1: "FP16"
   of 2: "Q8_0"
   of 3: "I2_S"
+  of 4: "I2_S_DP4A"
   else: "UNKNOWN"
 
 proc cNameToString(a: array[64, char]): string =
@@ -615,10 +688,20 @@ proc runSelfTestCpu(cfg: RunnerConfig) =
     if abs(rt - v) > 1e-3:
       fail(&"roundtrip fp16 falhou para {v}: {rt}")
 
+  # Verificacao exaustiva dos 256 valores de byte do unpack_4trits_i8x4
+  for b in 0 .. 255:
+    let packed = unpack4TritsI8x4Nim(b.uint32)
+    for k in 0 ..< 4:
+      let code = (b shr (k * 2)) and 3
+      let expected = (if code == 1: 1 elif code == 2: -1 else: 0).int8
+      let got = cast[int8](((packed shr (k * 8)) and 0xFF'u32).uint8)
+      if got != expected:
+        fail(&"unpack_4trits_i8x4 falhou em byte={b} lane={k}: got={got} expected={expected}")
+
   let mb = buildMegaBuffers()
   let steps = min(cfg.steps, 4)
   var results = newJArray()
-  for mode in [ModeFp32, ModeQ8_0, ModeI2_S]:
+  for mode in [ModeFp32, ModeQ8_0, ModeI2_S, ModeI2_S_Dp4a]:
     let o = runOracleMegakernelFp64(mb, mode, steps, 1)
     var bad = 0
     for lv in o.lastLogits:
@@ -685,10 +768,10 @@ proc main() =
   if not barOk: allOk = false
   echo &"[resident_runner] Prova 1 Barreira: ok={barOk} blocks={barRes.numBlocks} passes={barRes.verifiedPasses}/{cfg.repeats} avg={barRes.avgUsPerBarrier:.2f}us p99={barRes.p99UsPerBarrier:.2f}us max={barRes.maxUsPerBarrier:.2f}us"
 
-  # Prova 2: Megakernel Persistente (FP32, Q8_0, I2_S)
+  # Prova 2: Megakernel Persistente (FP32, Q8_0, I2_S, I2_S_DP4A)
   let mb = buildMegaBuffers()
   var megaJson = newJArray()
-  for mode in [ModeFp32, ModeQ8_0, ModeI2_S]:
+  for mode in [ModeFp32, ModeQ8_0, ModeI2_S, ModeI2_S_Dp4a]:
     let oracle = runOracleMegakernelFp64(mb, mode, cfg.steps, 1)
     var gpuTokens = newSeq[cint](cfg.steps)
     var gpuLogits = newSeq[cfloat](MegaVocab)
@@ -750,13 +833,13 @@ proc main() =
   let libBytes = if fileExists(cfg.libPath): getFileSize(cfg.libPath) else: 0'i64
   echo &"[resident_runner] binarios: runner={runnerBytes} bytes, lib={libBytes} bytes"
 
-  # Sub-prova 2B: Streaming Uncached Bitwidth
-  var bwEntries: array[4, BitwidthEntry]
+  # Sub-prova 2B: Streaming Uncached Bitwidth (5 formatos incluindo I2_S_DP4A)
+  var bwEntries: array[5, BitwidthEntry]
   let bwRc = bwFn(cfg.bwRepeats.cint, addr bwEntries[0])
   var bwOk = (bwRc == 0)
   var bwJson = newJArray()
   let fp32AvgUs = bwEntries[0].avgUs
-  for f in 0 ..< 4:
+  for f in 0 ..< 5:
     let e = bwEntries[f]
     if e.ok != 1 or e.nanOrInfCount != 0: bwOk = false
     let speedupVsFp32 = if e.avgUs > 0.0 and fp32AvgUs > 0.0: fp32AvgUs / e.avgUs else: 0.0
