@@ -872,6 +872,35 @@ proc main() =
       check not txtAnexado.contains("ternary_train_kernels.cu")
       check not txtAnexado.contains("gpu_resident_kernels.cu")
 
+    test "gen-script --nvidia-probe embute só a sonda Nim puro, sem .cu, com SHA-256":
+      let scriptOut = tmpRoot / "nvidia_probe_runner.py"
+      let r = runCli(["gen-script", "--nvidia-probe", "--arch", "auto",
+                      "--args", "--out metrics_probe.json",
+                      "--out", scriptOut])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("nvidia_probe.nim")
+      check txt.contains("metrics_probe.json")
+      check txt.contains("CU_FILE = \"\"")
+      # Bundle do preset só leva a sonda: nada das outras suítes.
+      check not txt.contains("gpu_resident_kernels.cu")
+      check not txt.contains("ternary_train_kernels.cu")
+      check not txt.contains("tft_kernels.cu")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      check entries.len == 1
+      let entry = entries[0]
+      check entry["path"].getStr() == "nvidia_probe.nim"
+      let decoded = decode(entry["b64"].getStr())
+      check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
+      check decoded == readFile("resident" / "nvidia_probe.nim")
+
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
   for _ in 1 .. 30:

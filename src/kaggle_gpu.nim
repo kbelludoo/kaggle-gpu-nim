@@ -67,6 +67,7 @@ type
     residentMode: bool
     residentTernaryMode: bool
     residentTftMode: bool
+    nvidiaProbeMode: bool
     tftDatasetPath: string
     filePath: string
     bundleDir: string
@@ -403,11 +404,15 @@ proc collectBundleFiles(bundleDir: string): seq[tuple[rel, full: string]] =
 
 proc generateBundleScript(cfg: CliConfig): string =
   let bundleDir = if cfg.bundleDir.len > 0: cfg.bundleDir else: "resident"
+  # A sonda Nvidia é Nim puro sem kernel CUDA: cuFile vazio pula o nvcc
+  # no script gerado (os outros presets seguem exigindo o .cu).
   let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile
+                elif cfg.nvidiaProbeMode: ""
                 elif cfg.residentTftMode: "tft_kernels.cu"
                 elif cfg.residentTernaryMode: "ternary_train_kernels.cu"
                 else: "gpu_resident_kernels.cu").replace('\\', '/')
   let target = (if cfg.target.len > 0 and cfg.target != DefaultTarget: cfg.target
+                elif cfg.nvidiaProbeMode: "nvidia_probe.nim"
                 elif cfg.residentTftMode: "tft_runner.nim"
                 elif cfg.residentTernaryMode: "ternary_train_runner.nim"
                 elif cfg.residentMode: "gpu_resident_runner.nim"
@@ -421,10 +426,12 @@ proc generateBundleScript(cfg: CliConfig): string =
 
   var files = collectBundleFiles(bundleDir)
   if cfg.bundleDir.len == 0 and
-     (cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode):
+     (cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
+      cfg.nvidiaProbeMode):
     # Preset embute só os fontes da própria suíte: a fonte do kernel
     # no Kaggle tem teto de 1 MB e as suítes não se importam entre si.
-    let prefixo = if cfg.residentTftMode: "tft_"
+    let prefixo = if cfg.nvidiaProbeMode: "nvidia_probe"
+                  elif cfg.residentTftMode: "tft_"
                   elif cfg.residentTernaryMode: "ternary_train_"
                   else: "gpu_resident_"
     var filtrados: seq[tuple[rel, full: string]] = @[]
@@ -476,7 +483,7 @@ proc generateBundleScript(cfg: CliConfig): string =
       "sha256": sha256Hex(rawDataset),
       "b64": encode(rawDataset, safe = false).replace("\r", "").replace("\n", "")
     }
-  if not hasCu:
+  if cuFile.len > 0 and not hasCu:
     fail(&"arquivo CUDA '{cuFile}' não encontrado dentro de '{bundleDir}'")
   if not hasTarget:
     fail(&"arquivo alvo Nim '{target}' não encontrado dentro de '{bundleDir}'")
@@ -634,20 +641,23 @@ def main():
     env["PATH"] = nim_dir + os.pathsep + env.get("PATH", "")
 
     run(["nim", "--version"], env=env)
-    run(["nvcc", "--version"], env=env)
+    run(["nvcc", "--version"], env=env, check=bool(CU_FILE))
     run(["nvcc", "--list-gpu-arch"], env=env, check=False)
 
     extract_bundle(SRC_DIR)
     eff_arch = detect_arch()
     print(f"[kaggle_gpu] arquitetura CUDA selecionada: {{eff_arch}}", flush=True)
 
-    run([
-        "nvcc", "-O3", f"-arch={{eff_arch}}", "-shared", "-Xcompiler", "-fPIC",
-        CU_FILE, "-o", SO_NAME, "-lcudart",
-    ], cwd=SRC_DIR, env=env)
-    so_path = os.path.join(SRC_DIR, SO_NAME)
-    if os.path.isfile(so_path):
-        print(f"[kaggle_gpu] tamanho {{SO_NAME}}: {{os.path.getsize(so_path)}} bytes", flush=True)
+    if CU_FILE:
+        run([
+            "nvcc", "-O3", f"-arch={{eff_arch}}", "-shared", "-Xcompiler", "-fPIC",
+            CU_FILE, "-o", SO_NAME, "-lcudart",
+        ], cwd=SRC_DIR, env=env)
+        so_path = os.path.join(SRC_DIR, SO_NAME)
+        if os.path.isfile(so_path):
+            print(f"[kaggle_gpu] tamanho {{SO_NAME}}: {{os.path.getsize(so_path)}} bytes", flush=True)
+    else:
+        print("[kaggle_gpu] sem arquivo CUDA no bundle (sonda Nim puro): nvcc pulado", flush=True)
 
     run([
         "nim", "c", "-d:release", "--mm:orc",
@@ -677,7 +687,7 @@ if __name__ == "__main__":
 
 proc generateScript(cfg: CliConfig): string =
   if cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
-     cfg.bundleDir.len > 0:
+     cfg.nvidiaProbeMode or cfg.bundleDir.len > 0:
     return generateBundleScript(cfg)
   let repo = if cfg.repo.len > 0: cfg.repo else: DefaultRepo
   let branch = if cfg.branch.len > 0: cfg.branch else: DefaultBranch
@@ -1204,6 +1214,7 @@ Opções principais:
   --resident                  Empacota suite GPU-residente local (resident/)
   --resident-ternary          Empacota treino 1,5-bit ternario sem peso float (resident/ternary_train_*)
   --resident-tft              Empacota julgadora ternaria de TFT (resident/tft_*)
+  --nvidia-probe              Empacota sonda Nim puro das bibliotecas Nvidia (resident/nvidia_probe.nim, sem .cu)
   --tft-dataset arquivo.tftbin.lz Dataset binario TFT comprimido embutido no bundle (SHA-256 no bundle)
   --file caminho              Arquivo do dataset-push (ex.: resident/tft_dataset.tftbin.lz)
   --auto-slug                 Push com slug vazio; Kaggle gera o slug a partir do --title
@@ -1312,6 +1323,8 @@ proc parseCli(): CliConfig =
         result.residentTernaryMode = optBoolVal()
       of "resident-tft":
         result.residentTftMode = optBoolVal()
+      of "nvidia-probe":
+        result.nvidiaProbeMode = optBoolVal()
       of "tft-dataset":
         result.tftDatasetPath = needVal()
       of "file":

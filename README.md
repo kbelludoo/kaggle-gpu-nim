@@ -12,7 +12,7 @@ CLI em **Nim 2.4+ puro** (zero dependências externas, somente stdlib) para disp
   - **Modo `torchnim` (padrão):** gera script Python para clonar o repo, compilar `nvcc -arch=sm_XX` e rodar o alvo Nim na GPU do Kaggle.
   - **Modo bundle/residente (`--resident` / `--bundle-dir` / `--cu`):** empacota arquivos locais (`.cu/.h/.cuh/.nim/.nims/.cfg`) em base64 + SHA-256 puro-Nim (FIPS 180-4) dentro do script Python, valida integridade na extração, suporta `--arch auto` (detecta `compute_cap` via `nvidia-smi`) e `--extract-only <dir>` para verificação local.
 - **Ciclo completo na REST API v1**: `push`, `status`, `wait`, `output` e `run` ponta a ponta, mais `dataset-push` (sobe arquivo como dataset privado, cria ou gera nova versão) para dados que não cabem no teto de 1 MB da fonte do kernel.
-- **Presets residentes**: `--resident` (suíte GPU-residente), `--resident-ternary` (treino 1,5-bit nascendo ternário) e `--resident-tft` (julgadora ternária de TFT com dado real); cada preset embute só os fontes da própria suíte.
+- **Presets residentes**: `--resident` (suíte GPU-residente), `--resident-ternary` (treino 1,5-bit nascendo ternário), `--resident-tft` (julgadora ternária de TFT com dado real) e `--nvidia-probe` (sonda Nim puro das bibliotecas Nvidia do container, sem `.cu`); cada preset embute só os fontes da própria suíte.
 - **Proteções embutidas**:
   - Detecta erros silenciosos dentro de respostas `HTTP 200` do `POST /kernels/push` (ex.: `error`, `hasError`, `versionNumber: 0` sem `ref`).
   - Normaliza `ref` com prefixo `/code/` retornado pelo `POST /kernels/push` (ex.: `/code/owner/slug-normalizado`) durante o comando `run`.
@@ -225,9 +225,24 @@ Dataset: 2.648 partidas ranked (71 puladas), split treino 1.802 / validação 31
 
 Pesos exportados: 82 KB (teto da régua: 256 KB; pares ≥ 62% e AUC ≥ 0,70 cumpridos com folga, acima da regra simples no mesmo teste). Grade completa (validação): B/0,75 → 77,9%; B/1,5 → 82,0%; A/0,75 → 87,7%; A/1,5 → 86,6%; A/3,0 → 87,6%; A/1,5 batch 64 → 87,6%; A/1,5 outra seed → 86,3%. A variante B (int4) oscila e fica abaixo da regra simples neste problema; a A (int8) é a que aprende além da contagem. Limites honestos: lote só BR e menor que a referência da RX 6600 (6.864 partidas, 88,1% pares / 84,0% mesmo nível / AUC 0,935, split diferente); número de prova de pipeline, não medida final do jogo — com o lote grande o mesmo comando reempacota e retreina.
 
+## Sonda das bibliotecas Nvidia (`--nvidia-probe`)
+
+`resident/nvidia_probe.nim` é Nim puro sem kernel CUDA: dentro do container ele mede GPUs visíveis (nome, compute capability, contagem), CUDA runtime/driver, cuBLAS, cuBLASLt, cuDNN, NCCL, cuRAND, cuSOLVER, cuSPARSE, cuSPARSELt, cuFFT, CUTLASS/CUB/Thrust (cabeçalhos), TensorRT, NVSHMEM, NVML, CUDA Graphs e nvcc — presente só com evidência (arquivo, versão de cabeçalho/soname ou função de versão via dynlib), ausente declarado ausente. Grava `metrics_probe.json` e imprime a tabela.
+
+```bash
+nim c -d:release --mm:orc -o:build/nvidia_probe resident/nvidia_probe.nim
+./build/nvidia_probe --self-test-cpu --out trabalho/self_test_probe.json
+./build/kaggle_gpu run --slug SEU_USER/nvidia-probe --title "Nvidia Probe" \
+  --nvidia-probe --arch auto --machine-shape NvidiaTeslaT4 \
+  --args "--out metrics_probe.json" --interval 10 --max-wait 600 \
+  --out kaggle_out/nvidia-probe
+```
+
+Prova medida (`kbelludoolord/nvidia-probe` version=3, parede 47,0 s, exit 0, `status: PASS`, Nim 2.4.4): **2× Tesla T4** CC 7.5 (40 SMs cada), CUDA 13.0 / driver 580.178.04, cuBLAS/cuBLASLt 13.1.1, cuDNN 9.14.0, NCCL 2.28.3, cuRAND 10.4.0, cuSOLVER 12.0.4, cuSPARSE 12.6.3, cuSPARSELt 0.8.0, cuFFT 12.0.0, CUB/Thrust em `include/cccl`, NVSHMEM (soname 3), NVML e CUDA Graphs presentes; **CUTLASS e TensorRT ausentes** nos caminhos padrão. Mapa completo com uso no treino ternário e como ligar cada biblioteca em Nim: [`docs/nvidia-stack.md`](docs/nvidia-stack.md).
+
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 27 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 28 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
