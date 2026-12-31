@@ -9,7 +9,7 @@
 ##   2. KAGGLE_USERNAME + KAGGLE_KEY   -> Authorization: Basic <base64(user:key)>
 ##   3. --creds <arquivo> ou ~/.kaggle/kaggle.json
 
-import std/[base64, httpclient, json, os, strformat, strutils, times, uri]
+import std/[algorithm, base64, httpclient, json, os, strformat, strutils, times, uri]
 import mini_ia
 
 const
@@ -58,6 +58,9 @@ type
     enableTpu: bool
     enableInternet: bool
     isPrivate: bool
+    residentMode: bool
+    bundleDir: string
+    cuFile: string
     timeoutSec: int
     intervalSec: int
     maxWaitSec: int
@@ -243,7 +246,305 @@ proc pyStrList(items: openArray[string]): string =
     node.add %it
   $node
 
+proc rotr32(x: uint32, n: uint32): uint32 {.inline.} =
+  (x shr n) or (x shl (32'u32 - n))
+
+proc sha256Hex(data: string): string =
+  ## Implementação pura Nim FIPS 180-4 (zero dependências externas).
+  const K: array[64, uint32] = [
+    0x428a2f98'u32, 0x71374491'u32, 0xb5c0fbcf'u32, 0xe9b5dba5'u32,
+    0x3956c25b'u32, 0x59f111f1'u32, 0x923f82a4'u32, 0xab1c5ed5'u32,
+    0xd807aa98'u32, 0x12835b01'u32, 0x243185be'u32, 0x550c7dc3'u32,
+    0x72be5d74'u32, 0x80deb1fe'u32, 0x9bdc06a7'u32, 0xc19bf174'u32,
+    0xe49b69c1'u32, 0xefbe4786'u32, 0x0fc19dc6'u32, 0x240ca1cc'u32,
+    0x2de92c6f'u32, 0x4a7484aa'u32, 0x5cb0a9dc'u32, 0x76f988da'u32,
+    0x983e5152'u32, 0xa831c66d'u32, 0xb00327c8'u32, 0xbf597fc7'u32,
+    0xc6e00bf3'u32, 0xd5a79147'u32, 0x06ca6351'u32, 0x14292967'u32,
+    0x27b70a85'u32, 0x2e1b2138'u32, 0x4d2c6dfc'u32, 0x53380d13'u32,
+    0x650a7354'u32, 0x766a0abb'u32, 0x81c2c92e'u32, 0x92722c85'u32,
+    0xa2bfe8a1'u32, 0xa81a664b'u32, 0xc24b8b70'u32, 0xc76c51a3'u32,
+    0xd192e819'u32, 0xd6990624'u32, 0xf40e3585'u32, 0x106aa070'u32,
+    0x19a4c116'u32, 0x1e376c08'u32, 0x2748774c'u32, 0x34b0bcb5'u32,
+    0x391c0cb3'u32, 0x4ed8aa4a'u32, 0x5b9cca4f'u32, 0x682e6ff3'u32,
+    0x748f82ee'u32, 0x78a5636f'u32, 0x84c87814'u32, 0x8cc70208'u32,
+    0x90befffa'u32, 0xa4506ceb'u32, 0xbef9a3f7'u32, 0xc67178f2'u32
+  ]
+  var h: array[8, uint32] = [
+    0x6a09e667'u32, 0xbb67ae85'u32, 0x3c6ef372'u32, 0xa54ff53a'u32,
+    0x510e527f'u32, 0x9b05688c'u32, 0x1f83d9ab'u32, 0x5be0cd19'u32
+  ]
+  let bitLen = uint64(data.len) * 8'u64
+  var msg = newSeq[byte](data.len + 1)
+  for i in 0 ..< data.len:
+    msg[i] = byte(data[i])
+  msg[data.len] = 0x80'u8
+  while (msg.len mod 64) != 56:
+    msg.add 0'u8
+  for i in countdown(7, 0):
+    msg.add byte((bitLen shr uint64(i * 8)) and 0xFF'u64)
+
+  var w: array[64, uint32]
+  var off = 0
+  while off < msg.len:
+    for i in 0 ..< 16:
+      let j = off + i * 4
+      w[i] = (uint32(msg[j]) shl 24) or (uint32(msg[j + 1]) shl 16) or
+             (uint32(msg[j + 2]) shl 8) or uint32(msg[j + 3])
+    for i in 16 ..< 64:
+      let s0 = rotr32(w[i - 15], 7) xor rotr32(w[i - 15], 18) xor (w[i - 15] shr 3)
+      let s1 = rotr32(w[i - 2], 17) xor rotr32(w[i - 2], 19) xor (w[i - 2] shr 10)
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1
+
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
+    var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7]
+    for i in 0 ..< 64:
+      let s1 = rotr32(e, 6) xor rotr32(e, 11) xor rotr32(e, 25)
+      let ch = (e and f) xor ((not e) and g)
+      let t1 = hh + s1 + ch + K[i] + w[i]
+      let s0 = rotr32(a, 2) xor rotr32(a, 13) xor rotr32(a, 22)
+      let maj = (a and b) xor (a and c) xor (b and c)
+      let t2 = s0 + maj
+      hh = g; g = f; f = e; e = d + t1
+      d = c; c = b; b = a; a = t1 + t2
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh
+    off += 64
+
+  result = newStringOfCap(64)
+  for v in h:
+    result.add toHex(v, 8).toLowerAscii()
+
+proc collectBundleFiles(bundleDir: string): seq[tuple[rel, full: string]] =
+  const allowedExts = [".cu", ".h", ".cuh", ".nim", ".nims", ".cfg"]
+  if not dirExists(bundleDir):
+    fail(&"diretório de bundle não encontrado: {bundleDir}")
+  let rootAbs = absolutePath(bundleDir)
+  for full in walkDirRec(rootAbs):
+    if not fileExists(full): continue
+    let ext = splitFile(full).ext.toLowerAscii()
+    if ext notin allowedExts: continue
+    let rel = relativePath(full, rootAbs).replace('\\', '/')
+    result.add (rel, full)
+  result.sort(proc(a, b: tuple[rel, full: string]): int = cmp(a.rel, b.rel))
+  if result.len == 0:
+    fail(&"diretório de bundle vazio ou sem arquivos fonte (.cu/.h/.cuh/.nim/.nims/.cfg): {bundleDir}")
+
+proc generateBundleScript(cfg: CliConfig): string =
+  let bundleDir = if cfg.bundleDir.len > 0: cfg.bundleDir else: "resident"
+  let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile else: "gpu_resident_kernels.cu").replace('\\', '/')
+  let target = (if cfg.target.len > 0 and cfg.target != DefaultTarget: cfg.target
+                elif cfg.residentMode: "gpu_resident_runner.nim"
+                else: cfg.target).replace('\\', '/')
+  let arch = if cfg.arch.len > 0: cfg.arch else: DefaultArch
+  let nimVer = if cfg.nimVersion.len > 0: cfg.nimVersion else: DefaultNimVersion
+  let saveGlobs = if cfg.saveGlobs.len > 0: cfg.saveGlobs
+                  else: @["*.log", "*.json"]
+
+  let files = collectBundleFiles(bundleDir)
+  var hasCu = false
+  var hasTarget = false
+  var bundleArr = newJArray()
+  for item in files:
+    if item.rel == cuFile: hasCu = true
+    if item.rel == target: hasTarget = true
+    let raw = readFile(item.full)
+    let digest = sha256Hex(raw)
+    bundleArr.add %*{
+      "path": item.rel,
+      "sha256": digest,
+      "b64": encode(raw, safe = false).replace("\r", "").replace("\n", "")
+    }
+  if not hasCu:
+    fail(&"arquivo CUDA '{cuFile}' não encontrado dentro de '{bundleDir}'")
+  if not hasTarget:
+    fail(&"arquivo alvo Nim '{target}' não encontrado dentro de '{bundleDir}'")
+
+  let bundleJsonLit = $bundleArr
+  let cuLit = pyStrLiteral(cuFile)
+  let targetLit = pyStrLiteral(target)
+  let argsLit = pyStrLiteral(cfg.targetArgs)
+  let archLit = pyStrLiteral(arch)
+  let nimVerLit = pyStrLiteral(nimVer)
+  let globsLit = pyStrList(saveGlobs)
+
+  result = &"""# Script gerado por kaggle_gpu.nim (modo bundle/resident)
+import base64
+import glob
+import hashlib
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.request
+
+CU_FILE = {cuLit}
+TARGET = {targetLit}
+TARGET_ARGS = {argsLit}
+ARCH = {archLit}
+NIM_VERSION = {nimVerLit}
+SAVE_GLOBS = {globsLit}
+WORK_DIR = "/kaggle/working"
+SRC_DIR = "/tmp/kaggle_bundle"
+SO_NAME = "libgpu_resident.so"
+BUNDLE_FILES = {bundleJsonLit}
+
+
+def run(cmd, cwd=None, env=None, check=True):
+    print(f"[kaggle_gpu] $ {{' '.join(cmd)}}", flush=True)
+    proc = subprocess.run(cmd, cwd=cwd, env=env)
+    if check and proc.returncode != 0:
+        sys.exit(proc.returncode)
+    return proc.returncode
+
+
+def safe_join(root, rel_path):
+    clean = rel_path.replace("\\\\", "/").strip()
+    if not clean or clean.startswith("/") or ".." in clean.split("/"):
+        print(f"[kaggle_gpu] caminho inseguro no bundle: {{rel_path}}", file=sys.stderr)
+        sys.exit(2)
+    if len(clean) >= 2 and clean[1] == ":" and clean[0].isalpha():
+        print(f"[kaggle_gpu] caminho com drive rejeitado no bundle: {{rel_path}}", file=sys.stderr)
+        sys.exit(2)
+    root_abs = os.path.abspath(root)
+    dst = os.path.abspath(os.path.join(root_abs, clean))
+    if not (dst == root_abs or dst.startswith(root_abs + os.sep)):
+        print(f"[kaggle_gpu] path traversal detectado: {{rel_path}}", file=sys.stderr)
+        sys.exit(2)
+    return dst
+
+
+def extract_bundle(dst_dir):
+    if os.path.isdir(dst_dir):
+        shutil.rmtree(dst_dir)
+    os.makedirs(dst_dir, exist_ok=True)
+    for entry in BUNDLE_FILES:
+        rel = entry["path"]
+        expected = entry["sha256"].lower()
+        raw = base64.b64decode(entry["b64"].encode("ascii"))
+        actual = hashlib.sha256(raw).hexdigest().lower()
+        if actual != expected:
+            print(
+                f"[kaggle_gpu] SHA-256 divergente para {{rel}}: esperado={{expected}} obtido={{actual}}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        dst = safe_join(dst_dir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(raw)
+        print(f"[kaggle_gpu] extraido ok: {{rel}} ({{len(raw)}} bytes, sha256={{actual}})", flush=True)
+
+
+def detect_arch():
+    if ARCH.lower() != "auto":
+        return ARCH
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        first = out.splitlines()[0].strip() if out else ""
+        if "." in first:
+            maj, mn = first.split(".", 1)
+            maj = maj.strip()
+            mn = mn.strip()
+            if maj.isdigit() and mn.isdigit():
+                return f"sm_{{maj}}{{mn}}"
+    except Exception as exc:
+        print(f"[kaggle_gpu] aviso: falha ao detectar compute_cap ({{exc}}), usando sm_75", flush=True)
+    return "sm_75"
+
+
+def ensure_nim():
+    nim_bin = shutil.which("nim")
+    if nim_bin:
+        print(f"[kaggle_gpu] nim já disponível: {{nim_bin}}", flush=True)
+        return os.path.dirname(nim_bin)
+    nim_root = f"/tmp/nim-{{NIM_VERSION}}"
+    nim_dir = os.path.join(nim_root, "bin")
+    if os.path.isfile(os.path.join(nim_dir, "nim")):
+        return nim_dir
+    url = f"https://nim-lang.org/download/nim-{{NIM_VERSION}}-linux_x64.tar.xz"
+    archive = f"/tmp/nim-{{NIM_VERSION}}-linux_x64.tar.xz"
+    print(f"[kaggle_gpu] baixando {{url}}", flush=True)
+    urllib.request.urlretrieve(url, archive)
+    if os.path.isdir(nim_root):
+        shutil.rmtree(nim_root)
+    run(["tar", "-xf", archive, "-C", "/tmp"])
+    return nim_dir
+
+
+def copy_artifacts(src_dir):
+    if not os.path.isdir(WORK_DIR):
+        return
+    copied = []
+    seen = set()
+    for pattern in SAVE_GLOBS:
+        for path in sorted(glob.glob(os.path.join(src_dir, pattern))):
+            if os.path.isfile(path):
+                name = os.path.basename(path)
+                if name in seen:
+                    continue
+                seen.add(name)
+                dst = os.path.join(WORK_DIR, name)
+                shutil.copy2(path, dst)
+                copied.append(name)
+    if copied:
+        print(f"[kaggle_gpu] artefatos salvos em {{WORK_DIR}}: {{', '.join(copied)}}", flush=True)
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--extract-only":
+        extract_bundle(sys.argv[2])
+        return
+
+    print("[kaggle_gpu] verificando GPU...", flush=True)
+    run(["nvidia-smi"], check=False)
+
+    nim_dir = ensure_nim()
+    env = os.environ.copy()
+    env["PATH"] = nim_dir + os.pathsep + env.get("PATH", "")
+
+    run(["nim", "--version"], env=env)
+    run(["nvcc", "--version"], env=env)
+
+    extract_bundle(SRC_DIR)
+    eff_arch = detect_arch()
+    print(f"[kaggle_gpu] arquitetura CUDA selecionada: {{eff_arch}}", flush=True)
+
+    run([
+        "nvcc", "-O3", f"-arch={{eff_arch}}", "-shared", "-Xcompiler", "-fPIC",
+        CU_FILE, "-o", SO_NAME, "-lcudart",
+    ], cwd=SRC_DIR, env=env)
+
+    run([
+        "nim", "c", "-d:release", "--mm:orc",
+        "-o:resident_target", TARGET,
+    ], cwd=SRC_DIR, env=env)
+
+    ld_path = ".:/usr/local/cuda/lib64:/usr/lib64-nvidia"
+    if env.get("LD_LIBRARY_PATH"):
+        ld_path = ld_path + ":" + env["LD_LIBRARY_PATH"]
+    env["LD_LIBRARY_PATH"] = ld_path
+
+    cmd = ["./resident_target"]
+    if TARGET_ARGS.strip():
+        cmd.extend(shlex.split(TARGET_ARGS))
+
+    rc = run(cmd, cwd=SRC_DIR, env=env, check=False)
+    copy_artifacts(SRC_DIR)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
 proc generateScript(cfg: CliConfig): string =
+  if cfg.residentMode or cfg.bundleDir.len > 0:
+    return generateBundleScript(cfg)
   let repo = if cfg.repo.len > 0: cfg.repo else: DefaultRepo
   let branch = if cfg.branch.len > 0: cfg.branch else: DefaultBranch
   let target = if cfg.target.len > 0: cfg.target else: DefaultTarget
@@ -599,7 +900,8 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
       baseIntervaloSec = cfg.intervalSec,
       baseTimeoutSec = cfg.timeoutSec)
     pollPendente = true
-    sleep(ajuste.intervaloPollSec * 1000)
+    let sleepSec = if cfg.intervalSec == 0: 0 else: ajuste.intervaloPollSec
+    sleep(sleepSec * 1000)
 
 proc printHelp() =
   echo """kaggle_gpu — runner Nim puro para treinar torchnim na GPU do Kaggle
@@ -626,8 +928,11 @@ Opções principais:
   --repo URL                  Repositório git (padrão: torchnim)
   --branch nome               Branch git (padrão: main)
   --target caminho.nim        Alvo Nim (padrão: tests/test_cuda.nim)
+  --resident                  Empacota suite GPU-residente local (resident/)
+  --bundle-dir dir            Empacota pasta local .cu/.h/.nim com SHA-256 embutido
+  --cu arquivo.cu             Arquivo CUDA relativo ao bundle (padrão: gpu_resident_kernels.cu)
   --args "..."                Argumentos passados ao binário compilado
-  --arch sm_75                Arquitetura CUDA para nvcc (padrão: sm_75)
+  --arch sm_75|auto           Arquitetura CUDA para nvcc (padrão: sm_75; use auto na GPU)
   --nim-version 2.2.4         Versão do Nim baixada no container
   --save-glob "*.tnim"        Glob extra salvo em /kaggle/working (repetível)
   --dataset owner/ds          Dataset Kaggle anexado (repetível)
@@ -722,6 +1027,12 @@ proc parseCli(): CliConfig =
         result.branch = needVal()
       of "target":
         result.target = needVal()
+      of "resident":
+        result.residentMode = optBoolVal()
+      of "bundle-dir":
+        result.bundleDir = needVal()
+      of "cu":
+        result.cuFile = needVal()
       of "args":
         result.targetArgs = needVal()
       of "arch":
@@ -831,6 +1142,10 @@ proc main() =
     ensureSlug(cfg)
     let auth = resolveAuth(cfg.credsPath)
     let res = apiPush(cfg, auth)
+    let refStr = res.getOrDefault("ref").getStr("").strip()
+    let normRef = if refStr.startsWith("/code/"): refStr[6 .. ^1] else: refStr
+    if normRef.split('/').len == 2:
+      cfg.slug = normRef
     let verNode = res.getOrDefault("versionNumber")
     let verStr = if verNode != nil and verNode.kind == JInt: $verNode.getInt() else: ""
     echo &"push ok: slug={cfg.slug} version={verStr}"

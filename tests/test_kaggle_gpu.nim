@@ -137,6 +137,9 @@ proc serverLoop(state: ptr MockServerState) {.thread.} =
       elif curMode == "push_error":
         let resp = %*{"error": "Phone verification required", "versionNumber": 0}
         sendHttp(client, 200, "OK", "application/json", $resp)
+      elif curMode == "push_renames_ref":
+        let resp = %*{"ref": "/code/alice/torchnim-gpu-norm", "url": "https://www.kaggle.com/code/alice/torchnim-gpu-norm", "versionNumber": 1}
+        sendHttp(client, 200, "OK", "application/json", $resp)
       else:
         let resp = %*{"ref": "alice/torchnim-gpu", "url": "https://www.kaggle.com/code/alice/torchnim-gpu", "versionNumber": 3}
         sendHttp(client, 200, "OK", "application/json", $resp)
@@ -552,6 +555,95 @@ proc main() =
       check r.outp.contains("run ok")
       check fileExists(outDir / "kernel.log")
       check fileExists(outDir / "sub" / "weights.tnim")
+
+    test "gen-script --resident gera bundle Python válido com SHA-256 e extração íntegra":
+      let scriptOut = tmpRoot / "resident_runner.py"
+      let extractDir = tmpRoot / "extracted_resident"
+      let r = runCli([
+        "gen-script",
+        "--resident",
+        "--arch", "sm_75",
+        "--out", scriptOut
+      ])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("gpu_resident_kernels.cu")
+      check txt.contains("gpu_resident_runner.nim")
+      check txt.contains("hashlib.sha256")
+      check txt.contains("libgpu_resident.so")
+      check txt.contains("ARCH = \"sm_75\"")
+      let pyCompile = execCmdEx("python -m py_compile " & quoteShell(scriptOut), options = {poStdErrToStdOut})
+      check pyCompile.exitCode == 0
+      let pyExtract = execCmdEx("python " & quoteShell(scriptOut) & " --extract-only " & quoteShell(extractDir), options = {poStdErrToStdOut})
+      check pyExtract.exitCode == 0
+      check readFile(extractDir / "gpu_resident_kernels.cu") == readFile("resident" / "gpu_resident_kernels.cu")
+      check readFile(extractDir / "gpu_resident_runner.nim") == readFile("resident" / "gpu_resident_runner.nim")
+
+    test "gen-script --resident --arch auto inclui detecção de compute_cap":
+      let scriptOut = tmpRoot / "resident_auto.py"
+      let r = runCli(["gen-script", "--resident", "--arch", "auto", "--out", scriptOut])
+      check r.code == 0
+      let txt = readFile(scriptOut)
+      check txt.contains("ARCH = \"auto\"")
+      check txt.contains("compute_cap")
+
+    test "gen-script --bundle-dir falha para pasta inexistente, vazia ou target ausente":
+      let missingRes = runCli(["gen-script", "--bundle-dir", tmpRoot / "does_not_exist"])
+      check missingRes.code == 1
+      let emptyDir = tmpRoot / "empty_bundle"
+      createDir(emptyDir)
+      let emptyRes = runCli(["gen-script", "--bundle-dir", emptyDir])
+      check emptyRes.code == 1
+      let badTargetDir = tmpRoot / "bad_target_bundle"
+      createDir(badTargetDir)
+      writeFile(badTargetDir / "gpu_resident_kernels.cu", "// empty cu\n")
+      let badTargetRes = runCli(["gen-script", "--bundle-dir", badTargetDir, "--target", "missing.nim"])
+      check badTargetRes.code == 1
+
+    test "push --resident envia script embutido sem vazar credenciais":
+      resetMock("normal")
+      let r = runCli([
+        "push",
+        "--slug", "alice/gpu-resident-cuda",
+        "--title", "GPU Resident CUDA",
+        "--resident",
+        "--arch", "auto",
+        "--api-base", apiBase,
+        "--creds", credsFile
+      ])
+      check r.code == 0
+      check r.outp.contains("push ok")
+      check not r.outp.contains(FakeKey)
+      withLock gState.lock:
+        check gState.reqs.len == 1
+        let bodyJson = parseJson(gState.reqs[0].body)
+        let text = bodyJson["text"].getStr()
+        check text.contains("gpu_resident_kernels.cu")
+        check text.contains("hashlib.sha256")
+        check text.contains("BUNDLE_FILES")
+
+    test "run normaliza ref com prefixo /code/ retornado pelo push":
+      resetMock("push_renames_ref")
+      let outDir = tmpRoot / "out_renames"
+      let r = runCli([
+        "run",
+        "--slug", "alice/torchnim-gpu",
+        "--interval", "0",
+        "--max-wait", "10",
+        "--out", outDir,
+        "--api-base", apiBase,
+        "--creds", credsFile
+      ])
+      check r.code == 0
+      check r.outp.contains("slug=alice/torchnim-gpu-norm")
+      check fileExists(outDir / "kernel.log")
+      withLock gState.lock:
+        var sawNormStatus = false
+        for req in gState.reqs:
+          if req.target.contains("kernelSlug=torchnim-gpu-norm"):
+            sawNormStatus = true
+        check sawNormStatus
 
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
