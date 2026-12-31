@@ -107,6 +107,7 @@ type
     b1, b2, b3: ptr cfloat,
     acc1I8, acc2I8, acc3I8: ptr int8,
     acc1I4, acc2I4, acc3I4: ptr uint8,
+    thA, thB: cint, pgainScale: cfloat,
     outRes: ptr TTrainResult
   ): cint {.cdecl.}
   EvalFn = proc(
@@ -129,6 +130,8 @@ type
     outPath: string
     saveModelPath: string
     selfTestCpu: bool
+    penalty: float64
+    sweep: bool
 
   TernaryModel = object
     w1Row: seq[uint32]
@@ -172,7 +175,9 @@ proc parseCli(): RunnerConfig =
     benchRepeats: 100,
     outPath: "metrics_ternary.json",
     saveModelPath: "model_ternary.i2s",
-    selfTestCpu: false
+    selfTestCpu: false,
+    penalty: 1.0,
+    sweep: false
   )
   let args = commandLineParams()
   var i = 0
@@ -181,6 +186,8 @@ proc parseCli(): RunnerConfig =
     inc i
     if tok == "--self-test-cpu":
       result.selfTestCpu = true
+    elif tok == "--sweep":
+      result.sweep = true
     elif tok.startsWith("--"):
       let body = tok[2 .. ^1]
       let eq = body.find('=')
@@ -201,9 +208,12 @@ proc parseCli(): RunnerConfig =
       of "bench-repeats": result.benchRepeats = max(1, parseInt(v))
       of "out": result.outPath = v
       of "save-model": result.saveModelPath = v
+      of "penalty": result.penalty = parseFloat(v)
       else: fail(&"opcao desconhecida: --{k}")
     else:
       fail(&"argumento inesperado: {tok}")
+  if result.penalty <= 0.0 or result.penalty.isNaN or classify(result.penalty) in {fcInf, fcNegInf}:
+    fail("--penalty deve ser decimal positivo e finito")
   if result.batchSize != 64:
     fail("esta fatia exige --batch 64 (alinhado ao dp4a de batch)")
 
@@ -229,6 +239,17 @@ proc randFloat(state: var uint64, scale: float32): float32 {.inline.} =
 
 proc roundHalfAway(v: float64): float64 {.inline.} =
   if v >= 0.0: floor(v + 0.5) else: ceil(v - 0.5)
+
+proc effectivePenalty(penalty: float64): tuple[thA, thB: int, thACapped, thBCapped: bool, pgainScale: float64] =
+  ## Penalidade = multiplicador do freio: limiar A/B multiplicado (com teto
+  ## do alcance do acumulador, declarado), probabilidade C dividida.
+  let rawA = roundHalfAway(ThA.float64 * penalty).int
+  let rawB = roundHalfAway(ThB.float64 * penalty).int
+  result.thA = min(112, max(1, rawA))
+  result.thB = min(7, max(1, rawB))
+  result.thACapped = rawA > 112
+  result.thBCapped = rawB > 7
+  result.pgainScale = 1.0 / penalty
 
 proc quantI8Sym(v: float64): int8 {.inline.} =
   var q = roundHalfAway(v).int
@@ -489,8 +510,10 @@ proc oracleOneStepTrain(
   ds: Dataset,
   mInit: TernaryModel,
   accInit: AccState,
-  batchSize: int
+  batchSize: int,
+  penalty: float64 = 1.0
 ): tuple[loss: float64, mOut: TernaryModel, accOut: AccState] =
+  let eff = effectivePenalty(penalty)
   var m = mInit
   var acc = accInit
   let invB = 1.0 / batchSize.float64
@@ -647,8 +670,8 @@ proc oracleOneStepTrain(
             if gInt > 32: gInt = 32
             if gInt < -32: gInt = -32
             var a = (accI8[flatIdx].int * 31) div 32 - gInt
-            if a >= ThA and trit < 1: inc trit; a -= ThA
-            elif a <= -ThA and trit > -1: dec trit; a += ThA
+            if a >= eff.thA and trit < 1: inc trit; a -= eff.thA
+            elif a <= -eff.thA and trit > -1: dec trit; a += eff.thA
             if a > 127: a = 127
             if a < -127: a = -127
             accI8[flatIdx] = a.int8
@@ -661,13 +684,13 @@ proc oracleOneStepTrain(
             if a > 0: dec a
             elif a < 0: inc a
             a -= gInt
-            if a >= ThB and trit < 1: inc trit; a -= ThB
-            elif a <= -ThB and trit > -1: dec trit; a += ThB
+            if a >= eff.thB and trit < 1: inc trit; a -= eff.thB
+            elif a <= -eff.thB and trit > -1: dec trit; a += eff.thB
             if a > 7: a = 7
             if a < -7: a = -7
             setInt4(accI4, flatIdx, a)
           else:
-            var pFlip = abs(gNorm) * PGainC
+            var pFlip = abs(gNorm) * (PGainC.float64 * eff.pgainScale).float32
             if pFlip > 0.15f: pFlip = 0.15f
             let h = mix32(RngSeed xor 0'u32 xor (layerId.uint32 * 0x85EBCA6B'u32) xor flatIdx.uint32)
             let uRand = (h and 0xFFFF'u32).float32 / 65536.0f
@@ -835,7 +858,7 @@ proc runSelfTestCpu(cfg: RunnerConfig) =
   let aInit = initAccState()
   var varsJson = newJArray()
   for v in [VariantInt8, VariantInt4, VariantStoch]:
-    let st = oracleOneStepTrain(v, ds, mInit, aInit, 64)
+    let st = oracleOneStepTrain(v, ds, mInit, aInit, 64, cfg.penalty)
     let diffs = countTritDiffs(mInit, st.mOut)
     varsJson.add %*{
       "variant": variantName(v),
@@ -851,9 +874,18 @@ proc runSelfTestCpu(cfg: RunnerConfig) =
   let ev = oracleEvalI2sDp4a(16, ds.valX, ds.valY, mLoaded)
   let modelBytes = getFileSize(tmpPath)
   let dtMs = (epochTime() - t0) * 1000.0
+  var sweepTh = newJArray()
+  for pen in [0.5, 0.75, 1.0, 1.5, 2.0]:
+    let eff = effectivePenalty(pen)
+    doAssert eff.thA >= 1 and eff.thA <= 112 and eff.thB >= 1 and eff.thB <= 7
+    sweepTh.add %*{"penalty": pen, "th_a": eff.thA, "th_a_capped": eff.thACapped,
+                   "th_b": eff.thB, "th_b_capped": eff.thBCapped,
+                   "pgain_c_stage0": PGainC.float64 * eff.pgainScale}
   let report = %*{
     "status": "PASS",
     "self_test_cpu": true,
+    "penalty": cfg.penalty,
+    "sweep_thresholds": sweepTh,
     "elapsed_ms": dtMs,
     "zero_float_weight_buffers": true,
     "variants_step1": varsJson,
@@ -909,7 +941,16 @@ proc main() =
   var bestModel: TernaryModel
   var variantsJson = newJArray()
 
-  for idx, v in variants:
+  let penalties = if cfg.sweep: @[0.5, 0.75, 1.0, 1.5, 2.0] else: @[cfg.penalty]
+  var points: seq[tuple[v: int, penalty: float64]] = @[]
+  for v in variants:
+    for pen in penalties:
+      points.add (v: v, penalty: pen)
+
+  for idx, pt in points:
+    let v = pt.v
+    let penalty = pt.penalty
+    let eff = effectivePenalty(penalty)
     # 1. Paridade 1-Step GPU vs Oraculo CPU FP64 (trits + acumuladores + loss)
     var m1 = mInit
     var a1 = aInit
@@ -927,9 +968,10 @@ proc main() =
       (if v == VariantInt4: addr a1.a1I4[0] else: nil),
       (if v == VariantInt4: addr a1.a2I4[0] else: nil),
       (if v == VariantInt4: addr a1.a3I4[0] else: nil),
+      eff.thA.cint, eff.thB.cint, eff.pgainScale.cfloat,
       addr r1
     )
-    let o1 = oracleOneStepTrain(v, ds, mInit, aInit, cfg.batchSize)
+    let o1 = oracleOneStepTrain(v, ds, mInit, aInit, cfg.batchSize, penalty)
     let tritDiffs1 = countTritDiffs(m1, o1.mOut)
     let accDiff1 = maxAccDiff(v, a1, o1.accOut)
     let lossDiff1 = abs(r1.initialLoss.float64 - o1.loss)
@@ -954,6 +996,7 @@ proc main() =
       (if v == VariantInt4: addr aFull.a1I4[0] else: nil),
       (if v == VariantInt4: addr aFull.a2I4[0] else: nil),
       (if v == VariantInt4: addr aFull.a3I4[0] else: nil),
+      eff.thA.cint, eff.thB.cint, eff.pgainScale.cfloat,
       addr rFull
     )
     var evLogits = newSeq[cfloat](NVal * TOut)
@@ -974,9 +1017,17 @@ proc main() =
       bestModel = mFull
 
     let bitsW = variantBits(v)
-    echo &"[ternary_train] Variante {variantName(v)} ({bitsW}b/peso treino, 2b/peso inf): ok={vOk} launches={rFull.launchCount} blocks={rFull.numBlocks} flips={rFull.tritFlipsTotal} loss={rFull.initialLoss:.4f}->{rFull.finalLoss:.4f} (-{lossRed:.1f}%) val_loss={evRes.loss:.4f} val_acc={evRes.accuracy*100.0:.2f}% gpu_ms={rFull.gpuMs:.2f} steps/s={rFull.stepsPerSec:.1f} | p1_trit_diff={tritDiffs1} p1_acc_diff={accDiff1:.1f} p1_loss_diff={lossDiff1:.3e}"
+    echo &"[ternary_train] Variante {variantName(v)} penalty={penalty} thA={eff.thA} thB={eff.thB} ({bitsW}b/peso treino, 2b/peso inf): ok={vOk} launches={rFull.launchCount} blocks={rFull.numBlocks} flips={rFull.tritFlipsTotal} loss={rFull.initialLoss:.4f}->{rFull.finalLoss:.4f} (-{lossRed:.1f}%) val_loss={evRes.loss:.4f} val_acc={evRes.accuracy*100.0:.2f}% gpu_ms={rFull.gpuMs:.2f} steps/s={rFull.stepsPerSec:.1f} | p1_trit_diff={tritDiffs1} p1_acc_diff={accDiff1:.1f} p1_loss_diff={lossDiff1:.3e}"
     variantsJson.add %*{
       "variant": variantName(v),
+      "penalty": penalty,
+      "effective_threshold_a": eff.thA,
+      "threshold_a_capped": eff.thACapped,
+      "effective_threshold_b": eff.thB,
+      "threshold_b_capped": eff.thBCapped,
+      "effective_threshold": (if v == VariantInt8: eff.thA elif v == VariantInt4: eff.thB else: 0),
+      "threshold_capped": (if v == VariantInt8: eff.thACapped elif v == VariantInt4: eff.thBCapped else: false),
+      "pgain_c_stage0": PGainC.float64 * eff.pgainScale,
       "ok": vOk,
       "train_bits_per_weight_logical": bitsW,
       "train_bytes_per_weight_logical": bitsW.float64 / 8.0,
@@ -1044,7 +1095,7 @@ proc main() =
                  inferBad == 0 and inferTop1 == NVal and inferMaxDiff <= TolLInf)
   let bestQualOk = (bestRed >= 80.0)
   if not inferOk or not bestQualOk: allOk = false
-  echo &"[ternary_train] Melhor variante: {variantName(variants[bestIdx])} (-{bestRed:.1f}% loss) | meta>=80%: {bestQualOk}"
+  echo &"[ternary_train] Melhor variante: {variantName(points[bestIdx].v)} (-{bestRed:.1f}% loss) | meta>=80%: {bestQualOk}"
   echo &"[ternary_train] Inferencia I2_S_DP4A (roundtrip disco): ok={inferOk} parity={inferTop1}/{NVal} L_inf={inferMaxDiff:.3e} avg_us={inferRes.avgUs:.1f} p99_us={inferRes.p99Us:.1f} max_us={inferRes.maxUs:.1f} n_reps={inferRes.repeats} inf/s={inferRes.inferencesPerSec:.0f} model_i2s={i2sBytes} bytes"
 
   # 4. Benchmark de streaming uncached I2_S_DP4A (8192x8192, pool 268.4 MB)
@@ -1053,8 +1104,32 @@ proc main() =
   if stRc != 0 or stRes.ok != 1: allOk = false
   echo &"[ternary_train] Streaming I2_S_DP4A (8192x8192, pool={stRes.poolBytes.float64/1e6:.1f}MB): ok={stRes.ok==1} avg_us={stRes.avgUs:.1f} p99_us={stRes.p99Us:.1f} max_us={stRes.maxUs:.1f} GB/s={stRes.gbPerS:.1f} GW/s={stRes.gwPerS:.1f}"
 
+  var peaksJson = newJArray()
+  for v in variants:
+    var peakPen = 0.0
+    var peakAcc = -1.0
+    var accAt1 = 0.0
+    for entry in variantsJson:
+      if entry["variant"].getStr() == variantName(v):
+        let acc = entry["val_accuracy"].getFloat()
+        if acc > peakAcc:
+          peakAcc = acc
+          peakPen = entry["penalty"].getFloat()
+        if abs(entry["penalty"].getFloat() - 1.0) < 1e-9:
+          accAt1 = acc
+    peaksJson.add %*{
+      "variant": variantName(v),
+      "peak_penalty": peakPen,
+      "peak_val_accuracy": peakAcc,
+      "val_accuracy_at_penalty_1": accAt1
+    }
+
   let report = %*{
     "status": (if allOk: "PASS" else: "FAIL"),
+    "sweep": cfg.sweep,
+    "penalty_grid": penalties,
+    "points_total": points.len,
+    "peaks": peaksJson,
     "timestamp": now().format("yyyy-MM-dd'T'HH:mm:sszzz"),
     "zero_float_weight_buffers": true,
     "zero_adam_fp32": true,
@@ -1081,7 +1156,7 @@ proc main() =
       "train_max_blocks_per_sm": dev.trainMaxBlocksPerSm
     },
     "variants": variantsJson,
-    "best_variant": variantName(variants[bestIdx]),
+    "best_variant": variantName(points[bestIdx].v),
     "best_loss_reduction_pct": bestRed,
     "quality_target_80pct_met": bestQualOk,
     "exported_inference_i2s_dp4a": {

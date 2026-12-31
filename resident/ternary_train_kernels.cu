@@ -365,6 +365,9 @@ __device__ __forceinline__ int update_i2s_word(
     int cols,
     int batch_i32,
     float layer_scale_g,
+    int th_a,
+    int th_b,
+    float pgain_scale,
     uint32_t* __restrict__ w_row,
     int8_t* __restrict__ acc_i8,
     uint8_t* __restrict__ acc_i4,
@@ -399,12 +402,12 @@ __device__ __forceinline__ int update_i2s_word(
             if (g_int < -32) g_int = -32;
             int a = (int)acc_i8[flat_idx];
             a = (a * 31) / 32 - g_int;
-            if (a >= T_TH_A && trit < 1) {
+            if (a >= th_a && trit < 1) {
                 trit += 1;
-                a -= T_TH_A;
-            } else if (a <= -T_TH_A && trit > -1) {
+                a -= th_a;
+            } else if (a <= -th_a && trit > -1) {
                 trit -= 1;
-                a += T_TH_A;
+                a += th_a;
             }
             if (a > 127) a = 127;
             if (a < -127) a = -127;
@@ -421,12 +424,12 @@ __device__ __forceinline__ int update_i2s_word(
                 else if (a < 0) a += 1;
             }
             a -= g_int;
-            if (a >= T_TH_B && trit < 1) {
+            if (a >= th_b && trit < 1) {
                 trit += 1;
-                a -= T_TH_B;
-            } else if (a <= -T_TH_B && trit > -1) {
+                a -= th_b;
+            } else if (a <= -th_b && trit > -1) {
                 trit -= 1;
-                a += T_TH_B;
+                a += th_b;
             }
             if (a > 7) a = 7;
             if (a < -7) a = -7;
@@ -438,7 +441,7 @@ __device__ __forceinline__ int update_i2s_word(
                 acc_i4[flat_idx >> 1] = (uint8_t)(prev | (((uint32_t)a & 0x0Fu) << 4));
             }
         } else {
-            float pg = (stage == 0) ? T_PGAIN_C : ((stage == 1) ? 0.004f : 0.0015f);
+            float pg = ((stage == 0) ? T_PGAIN_C : ((stage == 1) ? 0.004f : 0.0015f)) * pgain_scale;
             float p_flip = __fmul_rn(fabsf(g_norm), pg);
             if (p_flip > 0.15f) p_flip = 0.15f;
             uint32_t h = mix32(T_RNG_SEED ^ ((uint32_t)step * 0x9E3779B1u) ^
@@ -510,7 +513,10 @@ void k_persistent_ternary_train(
     float* __restrict__ layer_scale_g,
     float* __restrict__ sample_loss,
     float* __restrict__ loss_history,
-    unsigned long long* __restrict__ flip_counts
+    unsigned long long* __restrict__ flip_counts,
+    int th_a,
+    int th_b,
+    float pgain_scale
 ) {
     cg::grid_group grid = cg::this_grid();
     __shared__ double smem_d[8];
@@ -836,17 +842,17 @@ void k_persistent_ternary_train(
         for (int u = gid; u < T_W1_U; u += gstride) {
             local_flips += (unsigned long long)update_i2s_word(
                 variant, step, steps, 0, u, T_H1, T_IN, batch_i32, sg1,
-                w1_row, acc1_i8, acc1_i4, dz1_q8_T, x_q8_T);
+                th_a, th_b, pgain_scale, w1_row, acc1_i8, acc1_i4, dz1_q8_T, x_q8_T);
         }
         for (int u = gid; u < T_W2_U; u += gstride) {
             local_flips += (unsigned long long)update_i2s_word(
                 variant, step, steps, 1, u, T_H2, T_H1, batch_i32, sg2,
-                w2_row, acc2_i8, acc2_i4, dz2_q8_T, a1_q8_T);
+                th_a, th_b, pgain_scale, w2_row, acc2_i8, acc2_i4, dz2_q8_T, a1_q8_T);
         }
         for (int u = gid; u < T_W3_U; u += gstride) {
             local_flips += (unsigned long long)update_i2s_word(
                 variant, step, steps, 2, u, T_OUT, T_H2, batch_i32, sg3,
-                w3_row, acc3_i8, acc3_i4, dz3_q8_T, a2_q8_T);
+                th_a, th_b, pgain_scale, w3_row, acc3_i8, acc3_i4, dz3_q8_T, a2_q8_T);
         }
         grid.sync();
 
@@ -1117,6 +1123,9 @@ int ternary_train_persistent(
     uint8_t* acc1_i4,
     uint8_t* acc2_i4,
     uint8_t* acc3_i4,
+    int th_a,
+    int th_b,
+    float pgain_scale,
     TTrainResult* out
 ) {
     if (!out || !train_x_q8 || !train_x_scale || !train_y ||
@@ -1124,6 +1133,8 @@ int ternary_train_persistent(
         !rs1 || !rs2 || !rs3 || !b1 || !b2 || !b3) return -1;
     if (variant < VARIANT_INT8 || variant > VARIANT_STOCH) return -1;
     if (steps <= 0 || batch_size != T_MAX_BATCH || n_train < batch_size) return -1;
+    if (th_a < 1 || th_a > 112 || th_b < 1 || th_b > 7) return -1;
+    if (!(pgain_scale > 0.0f) || !isfinite(pgain_scale)) return -1;
 
     memset(out, 0, sizeof(TTrainResult));
     out->variant = variant;
@@ -1256,7 +1267,7 @@ int ternary_train_persistent(
             &d_a1f, &d_a2f, &d_a1q, &d_a2q, &d_a1sc, &d_a2sc,
             &d_dz3f, &d_dz2f, &d_dz1f, &d_dz3qs, &d_dz2qs, &d_dz3sc, &d_dz2sc,
             &d_xqT, &d_a1qT, &d_a2qT, &d_dz1qT, &d_dz2qT, &d_dz3qT,
-            &d_sg, &d_sloss, &d_lhist, &d_flips
+            &d_sg, &d_sloss, &d_lhist, &d_flips, &th_a, &th_b, &pgain_scale
         };
         dim3 grid((unsigned int)num_blocks);
         dim3 block(T_BLOCK_SIZE);

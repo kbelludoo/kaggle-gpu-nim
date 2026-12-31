@@ -660,6 +660,21 @@ proc main() =
           check decoded == readFile("resident" / "gpu_resident_runner.nim")
       check sawCu and sawNim
 
+    test "gen-script --resident-ternary --sweep embute grade de penalidade nos args":
+      let scriptOut = tmpRoot / "resident_ternary_sweep_runner.py"
+      let r = runCli([
+        "gen-script", "--resident-ternary", "--arch", "auto",
+        "--args", "--steps 500 --batch 64 --variant all --sweep --out metrics_sweep.json",
+        "--out", scriptOut
+      ])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("--sweep")
+      check txt.contains("metrics_sweep.json")
+      check txt.contains("ternary_train_runner.nim")
+      check txt.contains("*.json")
+
     test "gen-script --resident --arch auto inclui detecção de compute_cap":
       let scriptOut = tmpRoot / "resident_auto.py"
       let r = runCli(["gen-script", "--resident", "--arch", "auto", "--out", scriptOut])

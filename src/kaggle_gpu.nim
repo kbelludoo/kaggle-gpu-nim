@@ -8,6 +8,10 @@
 ##   1. KAGGLE_API_TOKEN               -> Authorization: Bearer <token>
 ##   2. KAGGLE_USERNAME + KAGGLE_KEY   -> Authorization: Basic <base64(user:key)>
 ##   3. --creds <arquivo> ou ~/.kaggle/kaggle.json
+##
+## Proxy: respeita https_proxy/HTTPS_PROXY, http_proxy/HTTP_PROXY e
+## all_proxy/ALL_PROXY, com bypass por no_proxy/NO_PROXY e localhost.
+## O valor do proxy nunca é impresso.
 
 import std/[algorithm, base64, httpclient, json, os, strformat, strutils, times, uri]
 import mini_ia
@@ -185,8 +189,70 @@ proc stripTrailingSlash(s: string): string =
   while result.endsWith('/') and result.len > 1:
     result.setLen(result.len - 1)
 
-proc newClient(timeoutSec: int, maxRedirects = 5): HttpClient =
-  newHttpClient(timeout = timeoutSec * 1000, maxRedirects = maxRedirects)
+proc proxyBypassed(hostname: string, port: string): bool =
+  ## no_proxy/NO_PROXY: entradas separadas por vírgula/espaço, com ponto
+  ## inicial opcional e porta opcional; "*" desliga o proxy para tudo.
+  ## localhost sempre vai direto (mock local de teste, por exemplo).
+  let host = hostname.toLowerAscii()
+  if host in ["localhost", "127.0.0.1", "::1"]:
+    return true
+  var raw = getEnv("no_proxy")
+  if raw.strip().len == 0:
+    raw = getEnv("NO_PROXY")
+  for entry in raw.split({',', ' ', '\t'}):
+    var e = entry.strip().toLowerAscii()
+    if e.len == 0:
+      continue
+    if e == "*":
+      return true
+    # Porta opcional no fim (ignora IPv6 entre colchetes, caso raro aqui).
+    if not e.startsWith('['):
+      let colon = e.rfind(':')
+      if colon > 0:
+        let entryPort = e[colon + 1 .. ^1]
+        e = e[0 ..< colon]
+        if entryPort.len > 0 and port.len > 0 and entryPort != port:
+          continue
+    if e.startsWith('.'):
+      e = e[1 .. ^1]
+    if e.len > 0 and (host == e or host.endsWith('.' & e)):
+      return true
+  false
+
+proc proxyFromEnv(targetUrl: string): Proxy =
+  ## Proxy do ambiente para o alvo, ou nil para conexão direta.
+  ## Nunca inclui o valor da variável em mensagem de erro.
+  let target = parseUri(targetUrl)
+  if target.hostname.len == 0:
+    return nil
+  let targetPort = if target.port.len > 0: target.port
+                   elif target.scheme.toLowerAscii() == "https": "443"
+                   else: "80"
+  if proxyBypassed(target.hostname, targetPort):
+    return nil
+  let names = if target.scheme.toLowerAscii() == "https":
+                ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+              else:
+                ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+  for name in names:
+    var raw = getEnv(name).strip()
+    if raw.len == 0:
+      continue
+    if "://" notin raw:
+      raw = "http://" & raw
+    let uri = parseUri(raw)
+    if uri.hostname.len == 0:
+      fail(&"variável de proxy inválida: {name} (sem host)")
+    let scheme = uri.scheme.toLowerAscii()
+    if scheme notin ["http", "https", "socks5h"]:
+      fail(&"variável de proxy inválida: {name} (esquema não suportado; use http, https ou socks5h)")
+    return newProxy(uri)
+  nil
+
+proc newClient(timeoutSec: int, maxRedirects = 5, targetUrl = ""): HttpClient =
+  let proxy = if targetUrl.len > 0: proxyFromEnv(targetUrl) else: nil
+  newHttpClient(timeout = timeoutSec * 1000, maxRedirects = maxRedirects,
+                proxy = proxy)
 
 proc isOkStatus(code: HttpCode): bool =
   let n = code.int
@@ -706,7 +772,7 @@ proc apiPush(cfg: CliConfig, auth: AuthInfo): JsonNode =
     payload["machineShape"] = %cfg.machineShape
 
   let url = stripTrailingSlash(cfg.apiBase) & "/kernels/push"
-  let client = newClient(cfg.timeoutSec)
+  let client = newClient(cfg.timeoutSec, targetUrl = url)
   defer: client.close()
   client.headers = newHttpHeaders({
     "Authorization": auth.headerValue,
@@ -744,7 +810,7 @@ proc apiStatusRaw(cfg: CliConfig, auth: AuthInfo): tuple[node: JsonNode, httpCod
   let url = stripTrailingSlash(cfg.apiBase) &
             "/kernels/status?userName=" & encodeUrl(owner) &
             "&kernelSlug=" & encodeUrl(name)
-  let client = newClient(cfg.timeoutSec)
+  let client = newClient(cfg.timeoutSec, targetUrl = url)
   defer: client.close()
   client.headers = newHttpHeaders({
     "Authorization": auth.headerValue,
@@ -778,7 +844,7 @@ proc downloadToFile(url, dstPath: string, apiBase: string, auth: AuthInfo, timeo
   var curUrl = url
   var resp: Response
   for hop in 0 .. 5:
-    let client = newClient(timeoutSec, maxRedirects = 0)
+    let client = newClient(timeoutSec, maxRedirects = 0, targetUrl = curUrl)
     defer: client.close()
     if sameHost(curUrl, apiBase):
       client.headers = newHttpHeaders({"Authorization": auth.headerValue})
@@ -806,7 +872,7 @@ proc apiOutput(cfg: CliConfig, auth: AuthInfo): tuple[filesDownloaded: int, logS
   let url = stripTrailingSlash(cfg.apiBase) &
             "/kernels/output?userName=" & encodeUrl(owner) &
             "&kernelSlug=" & encodeUrl(name)
-  let client = newClient(cfg.timeoutSec)
+  let client = newClient(cfg.timeoutSec, targetUrl = url)
   defer: client.close()
   client.headers = newHttpHeaders({
     "Authorization": auth.headerValue,

@@ -121,7 +121,7 @@ Execução `kaggle_gpu.exe run` E2E concluída com `V5_RC=0`, `0` warnings `nvcc
 
 ### Limites conhecidos
 - A GPU `P100 (sm_60)` não é alocada pelo runtime Kaggle atual e não é suportada pelo CUDA `13.0` nem por `__dp4a`.
-- Apenas o bootstrap mínimo enviado dentro de `POST /kernels/push` usa `language: "python"` (exigência da Kaggle REST API v1, que aceita apenas `"python"` ou `"r"`). Todo o CLI, suíte de testes (`25/25` + `7/7`), validação SHA-256/base64 e runners GPU são **100% Nim puro** (portáveis entre Windows e Linux).
+- Apenas o bootstrap mínimo enviado dentro de `POST /kernels/push` usa `language: "python"` (exigência da Kaggle REST API v1, que aceita apenas `"python"` ou `"r"`). Todo o CLI, suíte de testes (`26/26` + `7/7`), validação SHA-256/base64 e runners GPU são **100% Nim puro** (portáveis entre Windows e Linux).
 
 ## Treino e Inferência Nascendo em 1,5-bit Ternário (`--resident-ternary`)
 
@@ -151,9 +151,35 @@ Execução `kaggle_gpu.exe run` (`kbelludoo2/gpu-resident-ternary-1-5bit`, `vers
 - **Streaming uncached `I2_S_DP4A` (`8192×8192`, pool `268,4 MB`):** média `84,04 us` · P99/máx `86,08 us` (`repeats=10`), **`199,64 GB/s`**, **`798,55 GW/s`**, `nan_or_inf=0`.
 - **Ressalvas medidas:** `initial_loss`/`final_loss` são do batch 0 / batch final (`B=64`); `A_INT8_10BIT` atingiu `-90,77%` no treino com `val_loss=1.9706` (sinal de overfitting parcial / crescimento de margem de logits após ~7,8 épocas no dataset sintético de 4096 amostras), enquanto `B_INT4_6BIT` obteve menor `val_loss` (`1.6212`) e `val_acc=47,56%`.
 
+### Varredura de penalidade (`--sweep`, mesma régua da v5)
+
+Penalidade é multiplicador único do freio das viradas: limiar de virada multiplicado nas variantes A/B (teto do acumulador: A ≤ 112, B ≤ 7, corte declarado) e probabilidade de virada da C dividida; ganho e vazamento inalterados, estágios de esfriamento proporcionais. Uso: `--penalty <decimal>` num treino só ou `--sweep` para a grade 0.5/0.75/1.0/1.5/2.0 × A/B/C (15 treinos, 500 passos, batch 64, mesma seed/dataset) gravando `metrics_sweep.json`.
+
+Execução única na Tesla T4 (`kbelludoolord/ternary-penalty-sweep`, version=1, slug renomeado pelo Kaggle a partir do título): exit 0 em 59 s de parede, status PASS, 0 warnings do nvcc, Nim 2.4.4 no log. Paridade de 1 passo exata nos 15 pontos (trit_diffs=0, acc_l_inf=0.0, loss_abs_diff=2.79e-8) e o ponto 1.0 reproduziu a v5 bit a bit (A 52,64%, B 47,56%, C 43,55%).
+
+| Variante | Penalidade | Limiar efetivo | Loss treino | Redução | val_loss | val_acc | Flips | steps/s |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| `A_INT8_10BIT` | 0.5 | 28 | 2.7376 → 0.8357 | -69.47% | 1.5253 | 52.73% | 974064 | 495.1 |
+| `A_INT8_10BIT` | 0.75 | 42 | 2.7376 → 0.3743 | -86.33% | 1.7636 | 52.54% | 648912 | 587.9 |
+| `A_INT8_10BIT` | 1.0 | 56 | 2.7376 → 0.2528 | -90.77% | 1.9706 | 52.64% | 345372 | 588.1 |
+| `A_INT8_10BIT` | 1.5 | 84 | 2.7376 → 0.2053 | -92.50% | 2.0147 | 53.22% | 109595 | 588.1 |
+| `A_INT8_10BIT` | 2.0 | 112 | 2.7376 → 0.4057 | -85.18% | 1.9959 | 53.12% | 36733 | 588.3 |
+| `B_INT4_6BIT` | 0.5 | 3 | 2.7376 → 1.9347 | -29.33% | 2.0004 | 36.43% | 2256602 | 589.1 |
+| `B_INT4_6BIT` | 0.75 | 5 | 2.7376 → 0.8948 | -67.32% | 1.5978 | 50.39% | 638697 | 589.2 |
+| `B_INT4_6BIT` | 1.0 | 6 | 2.7376 → 0.5708 | -79.15% | 1.6212 | 47.56% | 458867 | 589.2 |
+| `B_INT4_6BIT` | 1.5 | 7 (teto) | 2.7376 → 0.6438 | -76.48% | 1.7121 | 48.54% | 334084 | 589.2 |
+| `B_INT4_6BIT` | 2.0 | 7 (teto) | 2.7376 → 0.6438 | -76.48% | 1.7121 | 48.54% | 334084 | 589.3 |
+| `C_STOCH_2BIT` | 0.5 | pgain 0.0200 | 2.7376 → 1.5251 | -44.29% | 1.8271 | 42.77% | 415253 | 590.3 |
+| `C_STOCH_2BIT` | 0.75 | pgain 0.0133 | 2.7376 → 1.5833 | -42.16% | 1.8326 | 41.41% | 281227 | 590.1 |
+| `C_STOCH_2BIT` | 1.0 | pgain 0.0100 | 2.7376 → 1.5671 | -42.76% | 1.8402 | 43.55% | 211082 | 590.5 |
+| `C_STOCH_2BIT` | 1.5 | pgain 0.0067 | 2.7376 → 1.4900 | -45.57% | 1.8625 | 39.75% | 142101 | 589.9 |
+| `C_STOCH_2BIT` | 2.0 | pgain 0.0050 | 2.7376 → 1.4153 | -48.30% | 1.8188 | 44.34% | 106954 | 590.2 |
+
+Picos de val_acc: **A em 1.5 → 53,22%** (+0,59 p.p. vs 1.0), **B em 0.75 → 50,39%** (+2,83 p.p. vs 1.0), **C em 2.0 → 44,34%** (+0,78 p.p. vs 1.0, curva ruidosa e não monotônica). Limites honestos: dataset sintético e seed única, val_acc em 1024 amostras (diferenças de ~1 p.p. são ~10 amostras); B satura no teto do acumulador int4 (penalidade 1.5 e 2.0 dão o mesmo limiar 7 e resultado idêntico); loss de treino é do batch final B=64 e a A segue com overfitting parcial (val_loss sobe com a penalidade mesmo quando val_acc sobe).
+
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 25 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 26 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
