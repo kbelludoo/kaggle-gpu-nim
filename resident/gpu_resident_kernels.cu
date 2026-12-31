@@ -224,19 +224,36 @@ __host__ static uint16_t float_to_half_bits_host(float f) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | half_m);
 }
 
-__device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
-    int tid = threadIdx.x;
-    smem[tid] = val;
-    __syncthreads();
-    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            smem[tid] += smem[tid + stride];
-        }
-        __syncthreads();
+__device__ __forceinline__ float block_reduce_sum_fast(float val, float* smem) {
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
     }
+    if (lane == 0) {
+        smem[wid] = val;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float wval = (lane < (BLOCK_SIZE >> 5)) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            wval += __shfl_down_sync(0xFFFFFFFFu, wval, offset);
+        }
+        if (lane == 0) {
+            smem[0] = wval;
+        }
+    }
+    __syncthreads();
     float res = smem[0];
     __syncthreads();
     return res;
+}
+
+__device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
+    return block_reduce_sum_fast(val, smem);
 }
 
 __device__ __forceinline__ float dot_row_fp32(
@@ -249,7 +266,7 @@ __device__ __forceinline__ float dot_row_fp32(
     for (int c = threadIdx.x; c < cols; c += BLOCK_SIZE) {
         acc += w_row[c] * x[c];
     }
-    return block_reduce_sum(acc, smem);
+    return block_reduce_sum_fast(acc, smem);
 }
 
 __device__ __forceinline__ float dot_row_q8_0(
@@ -259,21 +276,24 @@ __device__ __forceinline__ float dot_row_q8_0(
     float* smem
 ) {
     int n_blocks = cols / Q8_BLOCK_SIZE;
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int n_warps = BLOCK_SIZE >> 5;
     float acc = 0.0f;
-    for (int b = threadIdx.x; b < n_blocks; b += BLOCK_SIZE) {
+    for (int b = wid; b < n_blocks; b += n_warps) {
         const uint8_t* blk = w_row + (size_t)b * Q8_BLOCK_BYTES;
-        uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-        float d = half_bits_to_float(d_bits);
-        int base = b * Q8_BLOCK_SIZE;
-        float b_acc = 0.0f;
-        #pragma unroll 8
-        for (int i = 0; i < Q8_BLOCK_SIZE; ++i) {
-            int8_t q = (int8_t)blk[2 + i];
-            b_acc += (float)q * x[base + i];
+        float d = 0.0f;
+        if (lane == 0) {
+            uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            d = half_bits_to_float(d_bits);
         }
-        acc += d * b_acc;
+        d = __shfl_sync(0xFFFFFFFFu, d, 0);
+        int8_t q = (int8_t)blk[2 + lane];
+        float xv = x[b * Q8_BLOCK_SIZE + lane];
+        acc += d * ((float)q * xv);
     }
-    return block_reduce_sum(acc, smem);
+    return block_reduce_sum_fast(acc, smem);
 }
 
 __device__ __forceinline__ float dot_row_i2_s(
@@ -284,18 +304,40 @@ __device__ __forceinline__ float dot_row_i2_s(
     float* smem
 ) {
     int n_uints = cols / 16;
+    int tid = (int)threadIdx.x;
     float acc = 0.0f;
-    for (int u = threadIdx.x; u < n_uints; u += BLOCK_SIZE) {
-        uint32_t p = w_row[u];
-        int base = u * 16;
-        #pragma unroll 4
-        for (int i = 0; i < 16; ++i) {
-            uint32_t code = (p >> (i * 2)) & 3u;
-            float w = (code == 1u) ? 1.0f : ((code == 2u) ? -1.0f : 0.0f);
-            acc += w * x[base + i];
+    if ((n_uints & 31) == 0 && n_uints >= 32) {
+        int lane = tid & 31;
+        int wid = tid >> 5;
+        int n_warps = BLOCK_SIZE >> 5;
+        int shift = (lane & 15) * 2;
+        int half_sel = (lane >= 16) ? 1 : 0;
+        for (int u_base = wid * 32; u_base < n_uints; u_base += n_warps * 32) {
+            uint32_t my_word = w_row[u_base + lane];
+            int x_base = u_base * 16;
+            #pragma unroll 4
+            for (int s = 0; s < 16; ++s) {
+                uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, my_word, s * 2);
+                uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, my_word, s * 2 + 1);
+                uint32_t src_w = half_sel ? w_hi : w_lo;
+                uint32_t code = (src_w >> shift) & 3u;
+                float xv = x[x_base + s * 32 + lane];
+                acc += (code == 1u) ? xv : ((code == 2u) ? -xv : 0.0f);
+            }
+        }
+    } else {
+        for (int u = tid; u < n_uints; u += BLOCK_SIZE) {
+            uint32_t p = w_row[u];
+            int base = u * 16;
+            #pragma unroll 4
+            for (int i = 0; i < 16; ++i) {
+                uint32_t code = (p >> (i * 2)) & 3u;
+                float xv = x[base + i];
+                acc += (code == 1u) ? xv : ((code == 2u) ? -xv : 0.0f);
+            }
         }
     }
-    return block_reduce_sum(acc * scale, smem);
+    return block_reduce_sum_fast(acc * scale, smem);
 }
 
 __device__ __forceinline__ float dot_row_dispatch(
@@ -601,27 +643,8 @@ __global__ void k_bw_i2_s(const uint32_t* __restrict__ w, const float* __restric
     int r = (int)blockIdx.x;
     if (r >= rows) return;
     size_t row_u = (size_t)(cols / 16);
-    const uint4* w4 = (const uint4*)(w + (size_t)r * row_u);
-    int n4 = cols / 64;
-    float acc = 0.0f;
-    for (int i = threadIdx.x; i < n4; i += BLOCK_SIZE) {
-        uint4 v = w4[i];
-        uint32_t words[4] = {v.x, v.y, v.z, v.w};
-        int base = i * 64;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            uint32_t p = words[k];
-            int b = base + k * 16;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                uint32_t code = (p >> (j * 2)) & 3u;
-                float wt = (code == 1u) ? 1.0f : ((code == 2u) ? -1.0f : 0.0f);
-                acc += wt * x[b + j];
-            }
-        }
-    }
     __shared__ float smem[BLOCK_SIZE];
-    float s = block_reduce_sum(acc * scale, smem);
+    float s = dot_row_i2_s(w + (size_t)r * row_u, x, cols, scale, smem);
     if (threadIdx.x == 0) y[r] = s;
 }
 

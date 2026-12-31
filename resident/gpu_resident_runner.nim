@@ -745,15 +745,22 @@ proc main() =
       "nan_or_inf": parity.nanOrInf
     }
 
+  let runnerPath = getAppFilename()
+  let runnerBytes = if runnerPath.len > 0 and fileExists(runnerPath): getFileSize(runnerPath) else: 0'i64
+  let libBytes = if fileExists(cfg.libPath): getFileSize(cfg.libPath) else: 0'i64
+  echo &"[resident_runner] binarios: runner={runnerBytes} bytes, lib={libBytes} bytes"
+
   # Sub-prova 2B: Streaming Uncached Bitwidth
   var bwEntries: array[4, BitwidthEntry]
   let bwRc = bwFn(cfg.bwRepeats.cint, addr bwEntries[0])
   var bwOk = (bwRc == 0)
   var bwJson = newJArray()
+  let fp32AvgUs = bwEntries[0].avgUs
   for f in 0 ..< 4:
     let e = bwEntries[f]
     if e.ok != 1 or e.nanOrInfCount != 0: bwOk = false
-    echo &"[resident_runner] Sub-prova 2B {bwFormatName(f)}: ok={e.ok == 1} pool_mb={e.poolBytes.float64 / 1e6:.1f} avg_us={e.avgUs:.1f} p99_us={e.p99Us:.1f} max_us={e.maxUs:.1f} GB/s={e.gbPerS:.1f} GW/s={e.gwPerS:.1f} quant_cos_vs_fp32={e.cosineVsFp32:.6f} nan_inf={e.nanOrInfCount}"
+    let speedupVsFp32 = if e.avgUs > 0.0 and fp32AvgUs > 0.0: fp32AvgUs / e.avgUs else: 0.0
+    echo &"[resident_runner] Sub-prova 2B {bwFormatName(f)}: ok={e.ok == 1} pool_mb={e.poolBytes.float64 / 1e6:.1f} avg_us={e.avgUs:.1f} p99_us={e.p99Us:.1f} max_us={e.maxUs:.1f} GB/s={e.gbPerS:.1f} GW/s={e.gwPerS:.1f} speedup_vs_fp32={speedupVsFp32:.2f}x quant_cos_vs_fp32={e.cosineVsFp32:.6f} nan_inf={e.nanOrInfCount}"
     bwJson.add %*{
       "format": bwFormatName(f),
       "ok": (e.ok == 1),
@@ -768,6 +775,7 @@ proc main() =
       "max_us": e.maxUs,
       "gb_per_s": e.gbPerS,
       "gw_per_s": e.gwPerS,
+      "speedup_vs_fp32": speedupVsFp32,
       "cosine_vs_fp32": e.cosineVsFp32,
       "nan_or_inf": e.nanOrInfCount,
       "last_cuda_error": e.lastCudaError
@@ -803,6 +811,10 @@ proc main() =
   let report = %*{
     "status": (if allOk: "PASS" else: "FAIL"),
     "timestamp": now().format("yyyy-MM-dd'T'HH:mm:sszzz"),
+    "artifacts": {
+      "runner_bytes": runnerBytes,
+      "lib_bytes": libBytes
+    },
     "device": {
       "name": devName,
       "cc_major": dev.ccMajor,

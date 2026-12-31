@@ -645,6 +645,30 @@ proc main() =
             sawNormStatus = true
         check sawNormStatus
 
+    test "push envia machineShape somente quando --machine-shape é informado":
+      resetMock("normal")
+      let r1 = runCli([
+        "push", "--slug", "alice/torchnim-gpu",
+        "--machine-shape", "NvidiaTeslaT4",
+        "--api-base", apiBase, "--creds", credsFile
+      ])
+      check r1.code == 0
+      withLock gState.lock:
+        check gState.reqs.len == 1
+        let j1 = parseJson(gState.reqs[0].body)
+        check j1["machineShape"].getStr() == "NvidiaTeslaT4"
+
+      resetMock("normal")
+      let r2 = runCli([
+        "push", "--slug", "alice/torchnim-gpu",
+        "--api-base", apiBase, "--creds", credsFile
+      ])
+      check r2.code == 0
+      withLock gState.lock:
+        check gState.reqs.len == 1
+        let j2 = parseJson(gState.reqs[0].body)
+        check not j2.hasKey("machineShape")
+
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
   for _ in 1 .. 30:

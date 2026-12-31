@@ -58,6 +58,7 @@ type
     enableTpu: bool
     enableInternet: bool
     isPrivate: bool
+    machineShape: string
     residentMode: bool
     bundleDir: string
     cuFile: string
@@ -509,6 +510,7 @@ def main():
 
     run(["nim", "--version"], env=env)
     run(["nvcc", "--version"], env=env)
+    run(["nvcc", "--list-gpu-arch"], env=env, check=False)
 
     extract_bundle(SRC_DIR)
     eff_arch = detect_arch()
@@ -518,11 +520,17 @@ def main():
         "nvcc", "-O3", f"-arch={{eff_arch}}", "-shared", "-Xcompiler", "-fPIC",
         CU_FILE, "-o", SO_NAME, "-lcudart",
     ], cwd=SRC_DIR, env=env)
+    so_path = os.path.join(SRC_DIR, SO_NAME)
+    if os.path.isfile(so_path):
+        print(f"[kaggle_gpu] tamanho {{SO_NAME}}: {{os.path.getsize(so_path)}} bytes", flush=True)
 
     run([
         "nim", "c", "-d:release", "--mm:orc",
         "-o:resident_target", TARGET,
     ], cwd=SRC_DIR, env=env)
+    bin_path = os.path.join(SRC_DIR, "resident_target")
+    if os.path.isfile(bin_path):
+        print(f"[kaggle_gpu] tamanho resident_target: {{os.path.getsize(bin_path)}} bytes", flush=True)
 
     ld_path = ".:/usr/local/cuda/lib64:/usr/lib64-nvidia"
     if env.get("LD_LIBRARY_PATH"):
@@ -689,6 +697,8 @@ proc apiPush(cfg: CliConfig, auth: AuthInfo): JsonNode =
     "kernelDataSources": cfg.kernelSources,
     "modelDataSources": cfg.modelSources
   }
+  if cfg.machineShape.len > 0:
+    payload["machineShape"] = %cfg.machineShape
 
   let url = stripTrailingSlash(cfg.apiBase) & "/kernels/push"
   let client = newClient(cfg.timeoutSec)
@@ -941,6 +951,7 @@ Opções principais:
   --model-source ref          Model source anexado (repetível)
   --gpu true|false            Ativa GPU (padrão: true)
   --tpu true|false            Ativa TPU (padrão: false)
+  --machine-shape SHAPE       Acelerador Kaggle (ex.: NvidiaTeslaT4, NvidiaTeslaP100)
   --internet true|false       Ativa internet (padrão: true)
   --private true|false        Kernel privado (padrão: true)
   --timeout seg               Timeout HTTP em segundos (padrão: 30)
@@ -1058,6 +1069,8 @@ proc parseCli(): CliConfig =
         result.enableGpu = optBoolVal()
       of "tpu":
         result.enableTpu = optBoolVal()
+      of "machine-shape":
+        result.machineShape = needVal()
       of "internet":
         result.enableInternet = optBoolVal()
       of "private":
