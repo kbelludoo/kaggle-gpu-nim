@@ -64,6 +64,9 @@ Opção 2 — `kaggle.json` legado em `C:\Users\<user>\.kaggle\kaggle.json` (ou 
 .\build\kaggle_gpu.exe gen-script --resident --arch auto --out trabalho/resident_runner.py
 .\build\kaggle_gpu.exe run --slug SEU_USER/gpu-resident-cuda-nim --title "GPU Resident CUDA Nim" --resident --arch auto --interval 10 --max-wait 600 --out kaggle_out/resident
 
+# Treino e inferência nascendo em 1,5-bit ternário (I2_S, zero peso float, zero Adam FP32)
+.\build\kaggle_gpu.exe run --slug SEU_USER/gpu-resident-ternary-1-5bit --title "GPU Resident Ternary 1.5bit" --resident-ternary --arch auto --args "--steps 500 --batch 64 --variant all --out metrics_ternary.json --save-model model_ternary.i2s" --interval 10 --max-wait 600 --out kaggle_out/ternary
+
 # Bundle CUDA+Nim customizado
 .\build\kaggle_gpu.exe gen-script --bundle-dir minha_pasta --cu kernels.cu --target main.nim --arch sm_75 --out runner.py
 
@@ -118,11 +121,39 @@ Execução `kaggle_gpu.exe run` E2E concluída com `V5_RC=0`, `0` warnings `nvcc
 
 ### Limites conhecidos
 - A GPU `P100 (sm_60)` não é alocada pelo runtime Kaggle atual e não é suportada pelo CUDA `13.0` nem por `__dp4a`.
-- Apenas o bootstrap mínimo enviado dentro de `POST /kernels/push` usa `language: "python"` (exigência da Kaggle REST API v1, que aceita apenas `"python"` ou `"r"`). Todo o CLI, suíte de testes (`24/24` + `7/7`), validação SHA-256/base64 e runner GPU são **100% Nim puro** (portáveis entre Windows e Linux).
+- Apenas o bootstrap mínimo enviado dentro de `POST /kernels/push` usa `language: "python"` (exigência da Kaggle REST API v1, que aceita apenas `"python"` ou `"r"`). Todo o CLI, suíte de testes (`25/25` + `7/7`), validação SHA-256/base64 e runners GPU são **100% Nim puro** (portáveis entre Windows e Linux).
+
+## Treino e Inferência Nascendo em 1,5-bit Ternário (`--resident-ternary`)
+
+Preset integrado para treinar e inferir uma MLP `128→256→256→16` (`102.400` pesos, `528` linhas) **nascendo em ternário `-1/0/+1` (`I2_S`, 2 bits/peso)** em **1 único `cudaLaunchCooperativeKernel`**, sem master weights FP32/FP16, sem Adam FP32, sem PTQ e sem warm-start float:
+- `resident/ternary_train_kernels.cu`: forward e backward via `__dp4a` com pesos empacotados em dois layouts (`w_row` e `w_col`), escalas por linha FP16 (`row_scale_f16[528]`) e biases FP32 (`bias[528]`) declarados à parte, normalização por `mean_abs_g`, aritmética IEEE-754 explícita (`__fadd_rn`, `__fmul_rn`, `__fdiv_rn`), calibração discreta em 3 estágios e exportação/inferência `I2_S_DP4A`.
+- `resident/ternary_train_runner.nim`: host 100% Nim puro com `--self-test-cpu`, oráculo CPU `float64` (usado somente como régua de paridade), gravação/leitura `I2S2` (`.i2s`) e benchmark de streaming uncached.
+
+Build e self-test CPU local:
+
+```powershell
+nim c -d:release --mm:orc -o:build/ternary_train_runner.exe resident/ternary_train_runner.nim
+.\build\ternary_train_runner.exe --self-test-cpu --out trabalho/self_test_ternary_cpu.json --save-model trabalho/selftest_ternary.i2s
+```
+
+### Resultados reais medidos no Kaggle (`Tesla T4`, `sm_75`, CUDA 13.0, **Nim `2.4.4`**, v5)
+
+Execução `kaggle_gpu.exe run` (`kbelludoo2/gpu-resident-ternary-1-5bit`, `version=5`, `--steps 500 --batch 64 --variant all`): `exit 0` em **`43,72 s`** (`<= 120 s`), `status: "PASS"`, `0` warnings do `nvcc`, `coop=1`, `train_bpsm=2`, `blocks=80`, `launch_count=1`, `nan_or_inf=0`, `last_cuda_error=0`.
+- **Artefatos Linux remotos:** `runner = 334.200 B` · `libgpu_resident.so = 292.648 B` · `model_ternary.i2s = 28.788 B` (`I2S2`: `20 B` header + `1.056 B` escalas FP16 + `2.112 B` biases FP32 + `25.600 B` pesos `I2_S`).
+
+| Variante | Bits / peso (treino → inf) | Bytes / peso (treino → inf) | Loss treino (batch `B=64`) | Redução | `val_loss` (`1024`) | `val_acc` | Flips totais | `gpu_ms` | `steps/s` | Paridade 1-step (trits / acc / loss) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`A_INT8_10BIT`** (melhor) | `10 → 2` | `1,25 → 0,25` | `2.7375803 → 0.2527594` | **`-90,77%`** | `1.9706036` | **`52,64%`** | `345.372` | `963,38` | `519,0` | `0 / 0.0 / 2.788e-8` |
+| **`B_INT4_6BIT`** | `6 → 2` | `0,75 → 0,25` | `2.7375803 → 0.5707503` | `-79,15%` | **`1.6211930`** | `47,56%` | `458.867` | `838,65` | `596,2` | `0 / 0.0 / 2.788e-8` |
+| **`C_STOCH_2BIT`** (pior) | `2 → 2` | `0,25 → 0,25` | `2.7375803 → 1.5671133` | `-42,76%` | `1.8401686` | `43,55%` | `211.082` | **`836,64`** | **`597,6`** | `0 / 0.0 / 2.788e-8` |
+
+- **Inferência exportada `I2_S_DP4A` (pós-roundtrip em disco `.i2s`):** `roundtrip_trit_diffs=0`, `parity_top1_exact=1024/1024`, **`L_inf=0.0`**, média `123,01 us` · P99/máx `130,94 us` (`repeats=100`), **`8.324.359 inf/s`**, `nan_or_inf=0`.
+- **Streaming uncached `I2_S_DP4A` (`8192×8192`, pool `268,4 MB`):** média `84,04 us` · P99/máx `86,08 us` (`repeats=10`), **`199,64 GB/s`**, **`798,55 GW/s`**, `nan_or_inf=0`.
+- **Ressalvas medidas:** `initial_loss`/`final_loss` são do batch 0 / batch final (`B=64`); `A_INT8_10BIT` atingiu `-90,77%` no treino com `val_loss=1.9706` (sinal de overfitting parcial / crescimento de margem de logits após ~7,8 épocas no dataset sintético de 4096 amostras), enquanto `B_INT4_6BIT` obteve menor `val_loss` (`1.6212`) e `val_acc=47,56%`.
 
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 24 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 25 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim

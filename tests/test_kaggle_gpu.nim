@@ -749,6 +749,37 @@ proc main() =
         let j2 = parseJson(gState.reqs[0].body)
         check not j2.hasKey("machineShape")
 
+    test "gen-script --resident-ternary gera bundle ternario sem peso float com SHA-256 em Nim puro":
+      let scriptOut = tmpRoot / "resident_ternary_runner.py"
+      let r = runCli(["gen-script", "--resident-ternary", "--arch", "auto", "--out", scriptOut])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("ternary_train_kernels.cu")
+      check txt.contains("ternary_train_runner.nim")
+      check txt.contains("*.i2s")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      var sawCu = false
+      var sawNim = false
+      for entry in entries:
+        let rel = entry["path"].getStr()
+        let expectedSha = entry["sha256"].getStr().toLowerAscii()
+        let decoded = decode(entry["b64"].getStr())
+        check sha256HexTest(decoded) == expectedSha
+        if rel == "ternary_train_kernels.cu":
+          sawCu = true
+          check decoded == readFile("resident" / "ternary_train_kernels.cu")
+        elif rel == "ternary_train_runner.nim":
+          sawNim = true
+          check decoded == readFile("resident" / "ternary_train_runner.nim")
+      check sawCu and sawNim
+
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
   for _ in 1 .. 30:

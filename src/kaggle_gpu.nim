@@ -60,6 +60,7 @@ type
     isPrivate: bool
     machineShape: string
     residentMode: bool
+    residentTernaryMode: bool
     bundleDir: string
     cuFile: string
     timeoutSec: int
@@ -332,13 +333,17 @@ proc collectBundleFiles(bundleDir: string): seq[tuple[rel, full: string]] =
 
 proc generateBundleScript(cfg: CliConfig): string =
   let bundleDir = if cfg.bundleDir.len > 0: cfg.bundleDir else: "resident"
-  let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile else: "gpu_resident_kernels.cu").replace('\\', '/')
+  let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile
+                elif cfg.residentTernaryMode: "ternary_train_kernels.cu"
+                else: "gpu_resident_kernels.cu").replace('\\', '/')
   let target = (if cfg.target.len > 0 and cfg.target != DefaultTarget: cfg.target
+                elif cfg.residentTernaryMode: "ternary_train_runner.nim"
                 elif cfg.residentMode: "gpu_resident_runner.nim"
                 else: cfg.target).replace('\\', '/')
   let arch = if cfg.arch.len > 0: cfg.arch else: DefaultArch
   let nimVer = if cfg.nimVersion.len > 0: cfg.nimVersion else: DefaultNimVersion
   let saveGlobs = if cfg.saveGlobs.len > 0: cfg.saveGlobs
+                  elif cfg.residentTernaryMode: @["*.log", "*.json", "*.i2s"]
                   else: @["*.log", "*.json"]
 
   let files = collectBundleFiles(bundleDir)
@@ -551,7 +556,7 @@ if __name__ == "__main__":
 """
 
 proc generateScript(cfg: CliConfig): string =
-  if cfg.residentMode or cfg.bundleDir.len > 0:
+  if cfg.residentMode or cfg.residentTernaryMode or cfg.bundleDir.len > 0:
     return generateBundleScript(cfg)
   let repo = if cfg.repo.len > 0: cfg.repo else: DefaultRepo
   let branch = if cfg.branch.len > 0: cfg.branch else: DefaultBranch
@@ -939,6 +944,7 @@ Opções principais:
   --branch nome               Branch git (padrão: main)
   --target caminho.nim        Alvo Nim (padrão: tests/test_cuda.nim)
   --resident                  Empacota suite GPU-residente local (resident/)
+  --resident-ternary          Empacota treino 1,5-bit ternario sem peso float (resident/ternary_train_*)
   --bundle-dir dir            Empacota pasta local .cu/.h/.nim com SHA-256 embutido
   --cu arquivo.cu             Arquivo CUDA relativo ao bundle (padrão: gpu_resident_kernels.cu)
   --args "..."                Argumentos passados ao binário compilado
@@ -1040,6 +1046,8 @@ proc parseCli(): CliConfig =
         result.target = needVal()
       of "resident":
         result.residentMode = optBoolVal()
+      of "resident-ternary":
+        result.residentTernaryMode = optBoolVal()
       of "bundle-dir":
         result.bundleDir = needVal()
       of "cu":
