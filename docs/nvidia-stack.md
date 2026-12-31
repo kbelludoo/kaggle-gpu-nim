@@ -69,5 +69,10 @@ viável nesta alocação.
   não resolveu nesta lib host — ligar de verdade exige conferir a API
   desta versão antes de usar.
 - A contagem de 2 GPUs é desta alocação medida; outra execução pode
-  alocar 1 — o preset reporta o que houver, e `multi_gpu_nccl_viable`
-  no JSON diz se o caminho x2 estava aberto.
+  alocar 1. O preset reporta `gpu_count` e `nccl_symbols_available`
+  separadamente; `multi_gpu_nccl_viable` só fica verdadeiro com pelo menos
+  duas GPUs visíveis **e** os símbolos `ncclCommInitRank` e `ncclAllReduce`
+  realmente resolvidos. Isso verifica pré-requisitos, não executa uma
+  coletiva NCCL nem prova desempenho de treinamento. A leitura de macros
+  aceita somente literais decimais completos (opcionalmente entre parênteses
+  e com comentários finais), sem inferir valores a partir de expressões.

@@ -99,34 +99,48 @@ proc decodeCudaVersion*(raw: int): string =
   if patch > 0: &"{major}.{minor}.{patch}" else: &"{major}.{minor}"
 
 proc parseMacroInt*(headerText, macroName: string): int =
-  ## Lê `#define NOME 123` (ou `(123)`) de um cabeçalho. -1 se ausente.
+  ## Read only a whole decimal literal (optionally parenthesized).
+  ## A numeric prefix of an expression, hex/octal constant or another macro
+  ## is not evidence of a version. Trailing comments are harmless.
+  const ws = {' ', '\t', '\r'}
   for line in headerText.splitLines():
     let t = line.strip()
-    if not t.startsWith("#define"): continue
-    let rest = t["#define".len .. ^1].strip()
-    if not rest.startsWith(macroName): continue
-    let after = rest[macroName.len .. ^1]
-    if after.len > 0 and (after[0].isAlphaAscii or after[0] == '_'):
-      continue # macro com prefixo igual, ex.: NOME_EXTRA
-    # Só valor literal: `123` ou `(123)`. Expressão derivada, ex.:
-    # `#define THRUST_MAJOR_VERSION (THRUST_VERSION / 100000)`, não é
-    # versão lida — os operandos não podem virar número inventado.
-    let value = after.strip()
-    var digits = ""
-    if value.len > 0 and value[0] in '0' .. '9':
-      for ch in value:
-        if ch in '0' .. '9': digits.add ch
-        else: break
-    elif value.len > 2 and value[0] == '(' and value[1] in '0' .. '9':
-      for ch in value[1 .. ^1]:
-        if ch in '0' .. '9': digits.add ch
-        elif ch == ')': break
-        else:
-          digits = ""
-          break
-    if digits.len > 0:
-      try: return parseInt(digits)
-      except ValueError: return -1
+    if not t.startsWith("#"): continue
+    let directive = t[1 .. ^1].strip()
+    if not directive.startsWith("define") or directive.len <= 6 or
+        directive[6] notin ws: continue
+    let rest = directive[6 .. ^1].strip()
+    if not rest.startsWith(macroName) or rest.len <= macroName.len or
+        rest[macroName.len] notin ws: continue
+    let value = rest[macroName.len .. ^1].strip()
+    if value.len == 0: return -1
+    var i = 0
+    let paren = value[0] == '('
+    if paren: inc i
+    while i < value.len and value[i] in ws: inc i
+    let start = i
+    while i < value.len and value[i] in '0' .. '9': inc i
+    if start == i: return -1
+    let digits = value[start ..< i]
+    # C integers with a leading zero are octal (except zero itself).
+    if digits.len > 1 and digits[0] == '0': return -1
+    while i < value.len and value[i] in ws: inc i
+    if paren:
+      if i >= value.len or value[i] != ')': return -1
+      inc i
+    while i < value.len:
+      while i < value.len and value[i] in ws: inc i
+      if i >= value.len: break
+      if value[i] == '/' and i + 1 < value.len:
+        if value[i + 1] == '/': break
+        if value[i + 1] == '*':
+          let close = value.find("*/", i + 2)
+          if close < 0: return -1
+          i = close + 2
+          continue
+      return -1
+    try: return parseInt(digits)
+    except ValueError: return -1
   -1
 
 proc macroVersion(headerText: string, macros: seq[string]): string =
@@ -603,6 +617,11 @@ type Report = object
   gpus: seq[GpuInfo]
   libDirs: seq[string]
   incDirs: seq[string]
+  ncclSymbolsAvailable: bool
+
+proc multiGpuNcclViable(rep: Report): bool =
+  ## Prerequisites only; no NCCL collective has been executed.
+  rep.gpus.len >= 2 and rep.ncclSymbolsAvailable
 
 proc collect(): Report =
   result.libDirs = libSearchDirs()
@@ -683,6 +702,8 @@ proc collect(): Report =
     versionSymbol: "ncclGetVersion", versionKind: "intptr",
     presenceSymbols: @["ncclCommInitRank", "ncclAllReduce"]),
     libDirs, incDirs, h)
+  result.ncclSymbolsAvailable = h != nil and
+    symAddr(h, "ncclCommInitRank") != nil and symAddr(h, "ncclAllReduce") != nil
 
   h = nil
   result.items.add probeLib(LibSpec(
@@ -797,7 +818,8 @@ proc reportJson(rep: Report, mode, status: string): JsonNode =
     "probe": "nvidia_probe", "mode": mode, "status": status,
     "nim_version": NimVersion, "os": hostOS, "cpu": hostCPU,
     "gpu_count": rep.gpus.len,
-    "multi_gpu_nccl_viable": rep.gpus.len >= 2,
+    "nccl_symbols_available": rep.ncclSymbolsAvailable,
+    "multi_gpu_nccl_viable": multiGpuNcclViable(rep),
     "gpus": gpus, "items": items,
     "searched_lib_dirs": rep.libDirs,
     "searched_include_dirs": rep.incDirs}
@@ -810,7 +832,7 @@ proc printTable(rep: Report) =
     echo &"{it.name:<28} {estado:<9} {it.version:<18} {it.path}"
     for ev in it.evidence:
       echo &"    evidência: {ev}"
-  echo &"gpu_count={rep.gpus.len} multi_gpu_nccl_viable={rep.gpus.len >= 2}"
+  echo &"gpu_count={rep.gpus.len} multi_gpu_nccl_viable={multiGpuNcclViable(rep)}"
 
 # ---------------------------------------------------------------------------
 # Self-test CPU (lógica sem GPU) + main
@@ -847,6 +869,30 @@ proc selfTest(): bool =
   check parseMacroInt("#define X_VER (3)\n", "X_VER") == 3,
         "macro literal entre parênteses"
   check cmpVersion("9.10.2", "9.9.0") > 0, "cmpVersion 9.10 > 9.9"
+  for invalid in ["#define X_VER1 9", "#define X_VER 1 + 2",
+                  "#define X_VER 3*4", "#define X_VER (3) + 4",
+                  "#define X_VER (3", "#define X_VER 0x10",
+                  "#define X_VER 012", "#define X_VER 3 /* comment */ + 1",
+                  "#define X_VER 3suffix", "#define X_VER 1.5",
+                  "#define X_VER 1234567890123456789012345"]:
+    check parseMacroInt(invalid, "X_VER") == -1, "rejeita: " & invalid
+  for valid in ["#define X_VER 3", "#define X_VER (3)",
+                "#define X_VER ( 3 )", "#define X_VER 3 // comment",
+                "#define X_VER 3 /* comment */", "# define X_VER 3",
+                "#define X_VER\t3"]:
+    check parseMacroInt(valid, "X_VER") == 3, "aceita: " & valid
+  let fakeTwo = Report(gpus: @[GpuInfo(index: 0), GpuInfo(index: 1)])
+  check not reportJson(fakeTwo, "test", "PASS")["multi_gpu_nccl_viable"].getBool(),
+        "duas GPUs sem evidência NCCL não provam viabilidade"
+  let fakeReady = Report(gpus: fakeTwo.gpus, ncclSymbolsAvailable: true)
+  check reportJson(fakeReady, "test", "PASS")["multi_gpu_nccl_viable"].getBool(),
+        "duas GPUs e símbolos NCCL atendem pré-requisitos"
+  let fakeSingle = Report(gpus: @[GpuInfo(index: 0)], ncclSymbolsAvailable: true)
+  check not reportJson(fakeSingle, "test", "PASS")["multi_gpu_nccl_viable"].getBool(),
+        "uma GPU não atende pré-requisitos multi-GPU"
+  check not reportJson(fakeTwo, "test", "PASS")["nccl_symbols_available"].getBool(),
+        "JSON separa evidência de símbolos NCCL da contagem de GPUs"
+
 
   # Busca em diretório sintético: lib versionada + cabeçalho.
   let tmp = getTempDir() / "nvidia_probe_selftest"
