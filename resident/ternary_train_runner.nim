@@ -8,10 +8,12 @@
 import std/[dynlib, json, math, os, strformat, strutils, times]
 
 const
-  TIn = 128
-  TH1 = 256
-  TH2 = 256
-  TOut = 16
+  # Dimensões parametrizáveis por -d:TIn=... (preset --ternary-scale);
+  # sem define, o padrão histórico 128->256->256->16 não muda.
+  TIn {.intdefine.} = 128
+  TH1 {.intdefine.} = 256
+  TH2 {.intdefine.} = 256
+  TOut {.intdefine.} = 16
 
   TW1 = TH1 * TIn
   TW2 = TH2 * TH1
@@ -69,6 +71,8 @@ type
     samplesPerSec: cdouble
     lastCudaError: cint
     pad0: cint
+    memFreeBeforeAlloc: uint64
+    memFreeAfterAlloc: uint64
 
   TEvalResult {.bycopy.} = object
     ok: cint
@@ -132,6 +136,7 @@ type
     selfTestCpu: bool
     penalty: float64
     sweep: bool
+    scale: bool
 
   TernaryModel = object
     w1Row: seq[uint32]
@@ -188,6 +193,8 @@ proc parseCli(): RunnerConfig =
       result.selfTestCpu = true
     elif tok == "--sweep":
       result.sweep = true
+    elif tok == "--scale":
+      result.scale = true
     elif tok.startsWith("--"):
       let body = tok[2 .. ^1]
       let eq = body.find('=')
@@ -751,8 +758,8 @@ proc oracleOneStepTrain(
 
 proc oracleEvalI2sDp4a(nSamples: int, x: openArray[float32], y: openArray[cint], m: TernaryModel): tuple[logits: seq[float64], loss: float64, acc: float64] =
   result.logits = newSeq[float64](nSamples * TOut)
-  var sf = newSeq[float64](TH1)
-  var sq = newSeq[int8](TH1)
+  var sf = newSeq[float64](max(TH1, max(TIn, TH2)))
+  var sq = newSeq[int8](max(TH1, max(TIn, TH2)))
   var sumLoss = 0.0
   var correct = 0
 
@@ -896,6 +903,132 @@ proc runSelfTestCpu(cfg: RunnerConfig) =
   writeJson(cfg.outPath, report)
   echo &"[ternary_train] self-test-cpu PASS ({dtMs:.1f} ms) i2s_bytes={modelBytes} -> {cfg.outPath}"
 
+proc runScale(cfg: RunnerConfig, dev: TDeviceInfo, devName: string,
+              trainFn: TrainFn, runnerBytes, libBytes: int64) =
+  ## Teste de escala: treina a rede compilada (dims por -d:) sem oráculo
+  ## CPU/eval/streaming — em dezenas de milhões de pesos eles são
+  ## inviáveis no host; a paridade já está provada no tamanho padrão
+  ## com os mesmos kernels. Mede memória e passos/s na GPU.
+  let t0 = epochTime()
+  let ds = buildDataset()
+  let mInit = initTernaryModel()
+  let aInit = initAccState()
+  let hostSetupMs = (epochTime() - t0) * 1000.0
+  var variants: seq[int] = @[]
+  case cfg.variantArg
+  of "all": variants = @[VariantInt8, VariantInt4, VariantStoch]
+  of "a": variants = @[VariantInt8]
+  of "b": variants = @[VariantInt4]
+  of "c": variants = @[VariantStoch]
+  else: fail(&"variante invalida: {cfg.variantArg} (use all|a|b|c)")
+  let eff = effectivePenalty(cfg.penalty)
+  var allOk = true
+  var variantsJson = newJArray()
+  for v in variants:
+    var m = mInit
+    var a = aInit
+    var r: TTrainResult
+    let rc = trainFn(
+      v.cint, cfg.steps.cint, cfg.batchSize.cint, NTrain.cint,
+      unsafeAddr ds.trainXq8[0], unsafeAddr ds.trainXSc[0], unsafeAddr ds.trainY[0],
+      addr m.w1Row[0], addr m.w2Row[0], addr m.w3Row[0],
+      addr m.w2Col[0], addr m.w3Col[0],
+      addr m.rs1[0], addr m.rs2[0], addr m.rs3[0],
+      addr m.b1[0], addr m.b2[0], addr m.b3[0],
+      (if v == VariantInt8: addr a.a1I8[0] else: nil),
+      (if v == VariantInt8: addr a.a2I8[0] else: nil),
+      (if v == VariantInt8: addr a.a3I8[0] else: nil),
+      (if v == VariantInt4: addr a.a1I4[0] else: nil),
+      (if v == VariantInt4: addr a.a2I4[0] else: nil),
+      (if v == VariantInt4: addr a.a3I4[0] else: nil),
+      eff.thA.cint, eff.thB.cint, eff.pgainScale.cfloat,
+      addr r
+    )
+    let weightsRowBytes = TTotalW div 4
+    let weightsColBytes = (TW2 + TW3) div 4
+    let accBytes = (if v == VariantInt8: TTotalW
+                    elif v == VariantInt4: TTotalW div 2 else: 0)
+    let scalesBiasBytes = TTotalR * 2 + TTotalR * 4
+    let stateBytes = weightsRowBytes + weightsColBytes + accBytes + scalesBiasBytes
+    let bytesPerWeight = stateBytes.float64 / TTotalW.float64
+    let deviceDelta = r.memFreeBeforeAlloc.int64 - r.memFreeAfterAlloc.int64
+    let weightsFor10Gb = 10_000_000_000.0 / bytesPerWeight
+    let estSteps10Gb = if weightsFor10Gb > 0.0:
+        r.stepsPerSec.float64 * TTotalW.float64 / weightsFor10Gb else: 0.0
+    let lossRed = if r.initialLoss > 0.0:
+        (r.initialLoss - r.finalLoss) / r.initialLoss * 100.0 else: 0.0
+    let vOk = (rc == 0 and r.ok == 1 and r.launchCount == 1 and
+               r.nanOrInfCount == 0 and r.tritFlipsTotal > 0 and
+               not r.initialLoss.isNaN and not r.finalLoss.isNaN and
+               classify(r.initialLoss) notin {fcInf, fcNegInf} and
+               classify(r.finalLoss) notin {fcInf, fcNegInf} and
+               deviceDelta > 0)
+    if not vOk: allOk = false
+    echo &"[ternary_scale] {TIn}->{TH1}->{TH2}->{TOut} pesos={TTotalW} variante={variantName(v)} ok={vOk} loss={r.initialLoss:.4f}->{r.finalLoss:.4f} (-{lossRed:.1f}%) flips={r.tritFlipsTotal} gpu_ms={r.gpuMs:.2f} steps/s={r.stepsPerSec:.2f} estado={stateBytes}B ({bytesPerWeight:.3f} B/peso) delta_vram={deviceDelta}B"
+    variantsJson.add %*{
+      "variant": variantName(v),
+      "ok": vOk,
+      "launch_count": r.launchCount,
+      "num_blocks": r.numBlocks,
+      "steps": cfg.steps,
+      "batch_size": cfg.batchSize,
+      "trit_flips_total": r.tritFlipsTotal.int64,
+      "initial_loss": r.initialLoss,
+      "final_loss": r.finalLoss,
+      "loss_reduction_pct": lossRed,
+      "train_gpu_ms": r.gpuMs,
+      "ms_per_step": (if cfg.steps > 0: r.gpuMs / cfg.steps.float64 else: 0.0),
+      "steps_per_sec": r.stepsPerSec,
+      "samples_per_sec": r.samplesPerSec,
+      "nan_or_inf": r.nanOrInfCount,
+      "last_cuda_error": r.lastCudaError,
+      "memory": {
+        "weights_i2s_row_bytes": weightsRowBytes,
+        "weights_i2s_col_bytes": weightsColBytes,
+        "accumulator_bytes": accBytes,
+        "row_scales_bias_bytes": scalesBiasBytes,
+        "train_state_bytes": stateBytes,
+        "train_state_bytes_per_weight": bytesPerWeight,
+        "device_mem_free_before_alloc_bytes": r.memFreeBeforeAlloc.int64,
+        "device_mem_free_after_alloc_bytes": r.memFreeAfterAlloc.int64,
+        "device_alloc_delta_bytes": deviceDelta,
+        "device_delta_note": "delta inclui dataset, ativações e buffers de treino além do estado"
+      },
+      "extrapolation_10gb_estimate": {
+        "basis": "estimativa linear a partir do bytes/peso e steps/s medidos; nao e medicao",
+        "weights_fitting_10gb": weightsFor10Gb.int64,
+        "estimated_steps_per_sec_at_10gb": estSteps10Gb,
+        "estimated_seconds_per_step_at_10gb": (if estSteps10Gb > 0.0: 1.0 / estSteps10Gb else: 0.0)
+      }
+    }
+  let report = %*{
+    "status": (if allOk: "PASS" else: "FAIL"),
+    "mode": "scale",
+    "timestamp": now().format("yyyy-MM-dd'T'HH:mm:sszzz"),
+    "zero_float_weight_buffers": true,
+    "zero_adam_fp32": true,
+    "zero_ptq_baseline": true,
+    "topology": &"{TIn}->{TH1}->{TH2}->{TOut}",
+    "total_weights": TTotalW,
+    "total_rows": TTotalR,
+    "weights_vs_default_102400_x": TTotalW.float64 / 102400.0,
+    "host_setup_ms": hostSetupMs,
+    "artifacts": {"runner_bytes": runnerBytes, "lib_bytes": libBytes},
+    "device": {
+      "name": devName,
+      "cc_major": dev.ccMajor,
+      "cc_minor": dev.ccMinor,
+      "sm_count": dev.smCount,
+      "vram_bytes": dev.vramBytes.int64,
+      "cooperative_launch_supported": (dev.cooperativeLaunchSupported == 1),
+      "train_max_blocks_per_sm": dev.trainMaxBlocksPerSm
+    },
+    "variants": variantsJson
+  }
+  writeJson(cfg.outPath, report)
+  echo &"[ternary_scale] relatorio salvo: {cfg.outPath}"
+  if not allOk: quit(1)
+
 proc main() =
   let cfg = parseCli()
   if cfg.selfTestCpu:
@@ -923,6 +1056,10 @@ proc main() =
   echo &"[ternary_train] GPU: {devName} CC={dev.ccMajor}.{dev.ccMinor} SMs={dev.smCount} VRAM={dev.vramBytes div (1024*1024)}MB coop={dev.cooperativeLaunchSupported} train_bpsm={dev.trainMaxBlocksPerSm}"
   echo &"[ternary_train] binarios: runner={runnerBytes} bytes, lib={libBytes} bytes"
   if dev.cooperativeLaunchSupported == 0: fail("GPU nao suporta cudaLaunchCooperativeKernel")
+
+  if cfg.scale:
+    runScale(cfg, dev, devName, trainFn, runnerBytes, libBytes)
+    return
 
   let ds = buildDataset()
   let mInit = initTernaryModel()
@@ -1134,7 +1271,7 @@ proc main() =
     "zero_float_weight_buffers": true,
     "zero_adam_fp32": true,
     "zero_ptq_baseline": true,
-    "topology": "128->256->256->16",
+    "topology": &"{TIn}->{TH1}->{TH2}->{TOut}",
     "total_weights": TTotalW,
     "total_rows": TTotalR,
     "artifacts": {

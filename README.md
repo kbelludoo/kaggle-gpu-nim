@@ -255,9 +255,36 @@ nim c -d:release --mm:orc -o:build/cublaslt_matmul resident/cublaslt_matmul.nim
 
 Prova medida (`kbelludoolord/cublaslt-matmul-nim` version=1, parede 58 s, exit 0, `status: PASS`, Nim 2.4.4, Tesla T4 CC 7.5, cuBLASLt 13.1.1, CUDA runtime 13.0): **FP16** layout NN col-major, erro relativo máximo 9,6e-7 na conferência 64³ (0 fora da tolerância de 0,01), mediana **6,6608 ms** em 4096³ = **20,63 TFLOPS**; **INT8** layout NN col-major com escala INT32 (escala FP32 recusada com status 7 em todos os layouts), erro **exato (0)** na conferência, mediana **12,6085 ms** = **10,90 TOPS**. Limite honesto: é o primeiro algoritmo do heurístico no layout NN — piso medido da biblioteca, não pico da placa (saída FP32 no FP16 e NN no INT8 não são o caminho rápido dos tensor cores).
 
+## CUDA Graphs (`--cuda-graphs`)
+
+`resident/cuda_graphs.nim` é Nim puro sem kernel CUDA: carrega `libcudart` e `libcublasLt` via dynlib, cria stream não-default e eventos CUDA, e compara a mesma sequência de 100 matmuls FP16 pequenos (128×128×128, layout NN col-major já provado no `--cublaslt`) lançada direto contra a sequência capturada num CUDA Graph (`cudaStreamBeginCapture`/`EndCapture`/`cudaGraphInstantiate`) e relançada com um único `cudaGraphLaunch`. Saída conferida elemento a elemento entre os dois caminhos; custo de captura + instanciação medido à parte. Grava `metrics_cuda_graphs.json`.
+
+```bash
+nim c -d:release --mm:orc -o:build/cuda_graphs resident/cuda_graphs.nim
+./build/cuda_graphs --self-test-cpu --out trabalho/self_test_cuda_graphs.json
+./build/kaggle_gpu run --slug SEU_USER/cuda-graphs --title "CUDA Graphs Nim" \
+  --cuda-graphs --arch auto --machine-shape NvidiaTeslaT4 \
+  --args "--out metrics_cuda_graphs.json" --interval 10 --max-wait 600 \
+  --out kaggle_out/cuda-graphs
+```
+
+Prova medida (`kbelludoolord/cuda-graphs-nim` version=1, parede 52 s, exit 0, `status: PASS`, Nim 2.4.4, Tesla T4 CC 7.5, CUDA runtime 13.0, cuBLASLt 13.1.1): grafo com **100 nós**, saída **idêntica** à do direto (1.638.400 elementos, 0 diferentes, diferença máxima 0); mediana por sequência de 100 lançamentos (5 aquecimentos + 30 repetições, eventos CUDA): direto **0,7938 ms**, grafo **0,7504 ms** — ganho de **1,06×** (parede também 1,06×). Captura + instanciação custou **4,0947 ms**, ou seja, o grafo só se paga depois de ~94 relançamentos da sequência. Limite honesto: neste tamanho cada matmul já leva ~7,5 µs de GPU, então o overhead de lançamento (~0,43 µs por lançamento economizado) é fração pequena do total; o ganho cresce quando o trabalho por lançamento é menor ou a sequência é relançada muitas vezes — que é o caso do passo de treino residente.
+
+## Escala do treinador ternário (`--ternary-scale`)
+
+O mesmo treinador ternário de nascença compilado bem maior: dimensões parametrizadas por define (`-DT_IN/-DT_H1/-DT_H2/-DT_OUT` no nvcc, `-d:TIn/-d:TH1/-d:TH2/-d:TOut` no Nim; sem define, o padrão 128→256→256→16 não muda). O preset compila 1024→4096→4096→64 (**21.233.664 pesos**, 207× o padrão) e roda o runner com `--scale` (variante B/int4 por padrão), que mede memória de estado em bytes/peso, delta real de VRAM via `cudaMemGetInfo` e passos/s, sem oráculo CPU/eval/streaming (inviáveis nesse tamanho no host; a paridade com oráculo continua provada no tamanho padrão com os mesmos kernels). Grava `metrics_ternary_scale.json`.
+
+```bash
+./build/kaggle_gpu run --slug SEU_USER/ternary-scale --title "Ternary Scale Nim" \
+  --ternary-scale --arch auto --machine-shape NvidiaTeslaT4 \
+  --interval 10 --max-wait 600 --out kaggle_out/ternary-scale
+```
+
+Prova medida (`kbelludoolord/ternary-scale-nim` version=1, exit 0, `status: PASS`, Nim 2.4.4, Tesla T4 CC 7.5): 100 passos batch 64 num único launch cooperativo, perda **4,1526 → 3,0410 (−26,8%)**, 9.808.568 flips de trit, NaN/Inf 0; tempo de GPU **16.994,95 ms = 5,88 passos/s** (169,95 ms/passo). Estado de treino **20.234.624 bytes = 0,953 byte/peso** (pesos I2_S linha 5.308.416 + coluna 4.259.840 + acumulador int4 10.616.832 + escalas/bias 49.536); delta de VRAM medido 31.457.280 bytes (inclui dataset, ativações e buffers). Extrapolação linear declarada (estimativa, não medição): a 0,953 byte/peso caberiam ~**10,49 bilhões de pesos em 10 GB**, mas no ritmo medido cada passo batch 64 levaria ~84 s nessa escala — memória não é o gargalo, velocidade por passo é; escalar de verdade pede batch maior e kernels mais eficientes, não só caber.
+
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 34 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe` + 1 de `--cublaslt` + 5 de telemetria do wait) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local, Windows/Linux; 36 cenários, incluindo os presets novos CUDA Graphs e ternary-scale e os cinco testes de telemetria do wait), usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
