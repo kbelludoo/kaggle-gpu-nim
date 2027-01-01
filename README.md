@@ -61,7 +61,7 @@ Opção 2 — `kaggle.json` legado em `C:\Users\<user>\.kaggle\kaggle.json` (ou 
 # Enviar, aguardar conclusão e baixar log + artefatos
 .\build\kaggle_gpu.exe run --slug SEU_USER/torchnim-cuda-test --title "TorchNim CUDA Test" --target tests/test_cuda.nim --interval 15 --max-wait 900 --out kaggle_out/test
 
-# Suíte GPU-Residente CUDA + Nim (local -> Kaggle T4/P100)
+# Suíte GPU-Residente CUDA + Nim (local -> Kaggle; T4 validada; arquitetura detectada)
 .\build\kaggle_gpu.exe gen-script --resident --arch auto --out trabalho/resident_runner.py
 .\build\kaggle_gpu.exe run --slug SEU_USER/gpu-resident-cuda-nim --title "GPU Resident CUDA Nim" --resident --arch auto --interval 10 --max-wait 600 --out kaggle_out/resident
 
@@ -116,12 +116,12 @@ Execução `kaggle_gpu.exe run` E2E concluída com `V5_RC=0`, `0` warnings `nvcc
 *\*Nota: na Sub-prova 2B, `quant_cos_vs_fp32` mede a fidelidade de quantização ternária/int8 contra os pesos FP32 contínuos (`0.943349` em `I2_S_DP4A` é esperado para ternário 1,58-bit e praticamente idêntico aos `0.943355` de `I2_S` com ativação FP32); a paridade numérica GPU vs oráculo CPU `float64` do mesmo formato é verificada na Prova 2 (`L_inf=2.383e-7`, `cos=0.999999999999997`).*
 
 ### Probe factual `NvidiaTeslaP100` (`sm_60`) no Kaggle
-- Um push privado com `--machine-shape NvidiaTeslaP100` (`kbelludoo2/gpu-resident-p100-probe`) foi aceito pela API (`version=1`), porém o Kaggle **alocou `Tesla T4` (`CC 7.5`, `40 SMs`)** — confirmando a indisponibilidade/descontinuação da P100 neste runtime.
+- Um push privado com `--machine-shape NvidiaTeslaP100` (`kbelludoo2/gpu-resident-p100-probe`) foi aceito pela API (`version=1`), porém o Kaggle **alocou `Tesla T4` (`CC 7.5`, `40 SMs`)** — nesse pedido a P100 não foi entregue; a disponibilidade em futuras alocações não foi testada.
 - `nvcc --list-gpu-arch` (CUDA `13.0` do container Kaggle) lista somente: `compute_75` a `compute_121` (**`sm_60` foi removido do CUDA 13.0**).
 - `__dp4a` usado em `I2_S_DP4A` requer arquitetura **`sm_61+`** (ex.: `sm_75` T4, `sm_86`/`sm_89`).
 
 ### Limites conhecidos
-- A GPU `P100 (sm_60)` não é alocada pelo runtime Kaggle atual e não é suportada pelo CUDA `13.0` nem por `__dp4a`.
+- A tentativa registrada de alocar `P100 (sm_60)` recebeu uma T4. O `nvcc` CUDA 13.0 desse container não compila `sm_60`, e `__dp4a` exige `sm_61+`; confirme a GPU e a toolchain da sessão antes de executar.
 - Apenas o bootstrap mínimo enviado dentro de `POST /kernels/push` usa `language: "python"` (exigência da Kaggle REST API v1, que aceita apenas `"python"` ou `"r"`). Todo o CLI, suíte de testes (`26/26` + `7/7`), validação SHA-256/base64 e runners GPU são **100% Nim puro** (portáveis entre Windows e Linux).
 
 ## Treino e Inferência Nascendo em 1,5-bit Ternário (`--resident-ternary`)

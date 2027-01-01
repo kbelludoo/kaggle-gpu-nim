@@ -46,7 +46,10 @@ viável nesta alocação.
 2. **CUDA Graphs** — capturar o passo de treino residente; medir overhead
    de launch antes/depois.
 3. **NCCL nas 2 T4** — data-parallel com all-reduce; a alocação medida tem
-   2 GPUs, então a fatia não depende de sorte de alocação maior.
+   2 GPUs; a próxima alocação pode ter apenas uma. Na mesma sessão, rode a
+   sonda e uma pequena coletiva all-reduce com valores e soma conhecidos
+   antes de treinar. Se faltarem pré-requisitos, pule a fatia sem iniciar o
+   treino. A sonda de símbolos por si só não verifica comunicação.
 4. **cuDNN** — convolução/atenção de referência para quando a rede sair da MLP.
 5. **WMMA nativo ou CUTLASS vendorizado** — CUTLASS está ausente no
    container; ou os cabeçalhos entram no bundle (licença BSD, conferir) ou
@@ -71,5 +74,10 @@ viável nesta alocação.
   não resolveu nesta lib host — ligar de verdade exige conferir a API
   desta versão antes de usar.
 - A contagem de 2 GPUs é desta alocação medida; outra execução pode
-  alocar 1 — o preset reporta o que houver, e `multi_gpu_nccl_viable`
-  no JSON diz se o caminho x2 estava aberto.
+  alocar 1. O preset reporta `gpu_count` e `nccl_symbols_available`
+  separadamente; `multi_gpu_nccl_viable` só fica verdadeiro com pelo menos
+  duas GPUs visíveis **e** os símbolos `ncclCommInitRank` e `ncclAllReduce`
+  realmente resolvidos. Isso verifica pré-requisitos, não executa uma
+  coletiva NCCL nem prova desempenho de treinamento. A leitura de macros
+  aceita somente literais decimais completos (opcionalmente entre parênteses
+  e com comentários finais), sem inferir valores a partir de expressões.
