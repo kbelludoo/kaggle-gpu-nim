@@ -252,7 +252,8 @@ Medido na Tesla T4 (conta `kbelludoolord`, dataset privado `tft-ternary-dataset-
 
 Limite honesto: o ensemble ficou **abaixo** do melhor membro. Dois dos quatro membros pararam cedo e fracos (seed 1234: melhor época 4, validação 84,5%, teste 84,3%; seed 4234: melhor época 8, validação 85,2%, teste 85,0%), enquanto os outros dois treinaram até perto do fim (seeds 2234 e 3234: validação 88,5%, teste 88,4% e 88,4%). A média com membros fracos puxa o conjunto para baixo; selecionar membros pela validação antes de votar é o próximo passo, ainda não implementado. Pesos: ~598 KB por membro, 2.394.155 bytes no total — acima do teto de 256 KB da régua original, que vale para a rede única de 512 do lote pequeno. E a comparação com os 87,8% do lote pequeno é só referência: dataset, split e tamanho de teste são outros (aqui o teste sozinho tem 21.501 partidas contra 529), então 88,4% aqui não é "ganho de 0,6 ponto" sobre a mesma régua — é a mesma julgadora medida com muito mais dado, acima da regra simples por 3,7 pontos nos pares.
 
-O caminho `--ensemble` do código atual foi reprovado curto na T4 em 2027-01-01 (`kbelludoolord/tft-ensemble-nim` version=2, parede 58 s, exit 0, `PASS`): ensemble de 2 membros no lote pequeno fez 86,5% nos pares (membros 86,5% e 84,9%, regra simples 85,3%, AUC 0,917), só para validar o caminho sem repetir o treino grande.
+O caminho `--ensemble` do código atual foi provado de novo, curto, na T4 em 2027-01-01 (`kbelludoolord/tft-ensemble-nim` version=2, parede 58 s, exit 0, `PASS`): ensemble de 2 membros no lote pequeno fez 86,5% nos pares (membros 86,5% e 84,9%, regra simples 85,3%, AUC 0,917), só para validar o caminho sem repetir o treino grande.
+
 
 ## Sonda das bibliotecas Nvidia (`--nvidia-probe`)
 
@@ -313,7 +314,7 @@ Prova medida (`kbelludoolord/ternary-scale-nim` version=1, exit 0, `status: PASS
 
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 31 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe` + 1 de `--cublaslt` + 1 de `--cuda-graphs` + 1 de `--ternary-scale`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local, Windows/Linux; 36 cenários, incluindo os presets novos CUDA Graphs e ternary-scale e os cinco testes de telemetria do wait), usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
@@ -325,8 +326,8 @@ MIT
 
 ## Mini IA especialista (1,58 bit)
 
-`src/mini_ia.nim` é uma mini IA que entende somente do kaggle-gpu-nim: não conversa e não gasta cota sozinha. A partir de tempo decorrido, falhas de poll, mudança recente de status e tamanho da saída, ela ajusta o intervalo de polling do `wait` (limite 5–60 s, em volta do `--interval` configurado) e o timeout HTTP (limite 15–120 s). Pesos ternários -1/0/+1 empacotados 5 por byte; sem dados, mantém o padrão atual (10 s / 30 s).
+A mini IA de `src/mini_ia.nim` sugere intervalos de polling (5–60 s) e timeout HTTP (15–120 s) com pesos ternários -1/0/+1. No loop real de `wait` (também usado por `run`), o intervalo efetivo é a base configurada, limitada a 5–60 s, preservando explicitamente `--interval 0` e a espera de 5 s para novas execuções ainda não encontradas. O timeout HTTP não é alterado pela rede.
 
-Log persistente: ao aprender, a mini IA anexa uma linha legível em `mini_ia.log` (`ts=<epoch> entradas=<csv normalizado> ajuste=<saída> resultado=bom|ruim pesos=<hex ternário>`), para IA ou programador ler depois; ao abrir, ela relê o log e retoma os pesos da última linha válida, sem perder o que coletou ao reiniciar. Para zerar o aprendizado, apague o `mini_ia.log` (ausente ou corrompido = pesos iniciais, sem erro). Aprendizado ligado no loop do `wait`: cada poll registra se detectou mudança de status, e o desfecho complete/erro fecha o sinal.
+Cada consulta do loop, inclusive estados terminais e erros retornados, grava uma observação JSONL versão 1 em `mini_ia.observations.jsonl` no diretório de trabalho: tempo, estado em categorias fixas, mudança de estado, código HTTP, latência, espera anterior, base, sugestão e prazo. Sem slug, resposta, credencial, mensagem de erro ou conteúdo do job. O log não é enviado a nenhum serviço e para de crescer em 16 MiB (um processo CLI por histórico). Falha de gravação não derruba o programa.
 
-
+Uma mudança de estado ou conclusão do job não prova que o intervalo foi melhor. Por isso o loop registra `action_applied=false` e `reward=null`, não chama `aprender` e não carrega pesos de `mini_ia.log` legado. O arquivo antigo é preservado, assim como a API explícita. Treinamento exige rótulos auditados e comparação controlada de candidatos com a base, medindo atraso de detecção e número de chamadas; não use conclusão do job como recompensa. Nenhuma coleta inicia treinamento ou novas runs.
