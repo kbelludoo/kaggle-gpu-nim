@@ -4,7 +4,7 @@
 ##   Windows: nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
 ##   Linux:   nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu tests/test_kaggle_gpu.nim
 
-import std/[algorithm, base64, json, locks, net, os, osproc, strformat, strutils, times, unittest]
+import std/[algorithm, base64, json, locks, net, os, osproc, sequtils, strformat, strutils, times, unittest]
 
 const
   ExePath = when defined(windows): "build" / "kaggle_gpu.exe" else: "build" / "kaggle_gpu"
@@ -216,6 +216,20 @@ proc serverLoop(state: ptr MockServerState) {.thread.} =
         sendHttp(client, 401, "Unauthorized", "application/json", "{\"error\":\"invalid credentials\"}")
         client.close()
         continue
+      elif curMode == "notfound_then_complete" and curStatusCall == 1:
+        sendHttp(client, 404, "Not Found", "application/json", "{\"error\":\"not created\"}")
+        client.close()
+        continue
+      elif curMode == "notfound_then_complete":
+        resp = %*{"status": "complete"}
+      elif curMode == "invalid_json":
+        sendHttp(client, 200, "OK", "application/json", "not-json")
+        client.close()
+        continue
+      elif curMode == "unknown_then_complete" and curStatusCall == 1:
+        resp = %*{"status": "PRIVATE_PAYLOAD_123"}
+      elif curMode == "unknown_then_complete":
+        resp = %*{"status": "complete"}
       elif curStatusCall == 1:
         resp = %*{"status": "queued", "failureMessage": newJNull()}
       elif curStatusCall == 2:
@@ -281,8 +295,8 @@ proc serverLoop(state: ptr MockServerState) {.thread.} =
 
   server.close()
 
-proc runCli(args: openArray[string], envOverrides: openArray[(string, string)] = []): tuple[outp: string, code: int] =
-  var cmd = quoteShell(ExePath)
+proc runCli(args: openArray[string], envOverrides: openArray[(string, string)] = [], workingDir = ""): tuple[outp: string, code: int] =
+  var cmd = quoteShell(absolutePath(ExePath))
   for a in args:
     cmd.add " " & quoteShell(a)
   let saved = @[
@@ -296,7 +310,7 @@ proc runCli(args: openArray[string], envOverrides: openArray[(string, string)] =
   for (k, v) in envOverrides:
     putEnv(k, v)
   try:
-    let res = execCmdEx(cmd, options = {poStdErrToStdOut})
+    let res = execCmdEx(cmd, options = {poStdErrToStdOut}, workingDir = workingDir)
     result = (res.output, res.exitCode)
   finally:
     for (k, v) in saved:
@@ -551,6 +565,116 @@ proc main() =
       ])
       check r2.code == 1
       check r2.outp.contains("cancelled")
+
+    test "wait registra cada consulta real sem recompensa inferida e sem alterar legado":
+      resetMock("normal")
+      let work = tmpRoot / "obsnormal"
+      createDir(work)
+      let legacy = work / "mini_ia.log"
+      writeFile(legacy, "ts=1 entradas=1,1,1,1 ajuste=0 resultado=bom pesos=f200\n")
+      let before = readFile(legacy)
+      let r = runCli(["wait", "--slug", "alice/torchnim-gpu", "--interval", "0",
+                      "--max-wait", "10", "--api-base", apiBase, "--creds", credsFile],
+                      workingDir = work)
+      check r.code == 0
+      let raw = readFile(work / "mini_ia.observations.jsonl")
+      let rows = raw.strip().splitLines().mapIt(parseJson(it))
+      require rows.len == 3
+      check rows[0]["state"].getStr() == "queued"
+      check rows[1]["state"].getStr() == "running"
+      check rows[2]["state"].getStr() == "complete"
+      check rows[0]["previous_delay_sec"].kind == JNull
+      check not rows[0]["status_changed"].getBool()
+      check rows[1]["status_changed"].getBool()
+      for i, row in rows:
+        check row["schema"].getInt() == 1
+        check row["http_code"].getInt() == 200
+        check row["request_ms"].getInt() >= 0
+        check row["baseline_interval_sec"].getInt() == 0
+        check row["suggested_interval_sec"].getInt() == 0
+        check row["reward"].kind == JNull
+        check not row["action_applied"].getBool()
+        if i > 0: check row["previous_delay_sec"].getInt() == 0
+      check readFile(legacy) == before
+      check not raw.contains(FakeKey)
+      check not raw.contains(FakeUser)
+      check not raw.contains("torchnim-gpu")
+      withLock gState.lock:
+        check gState.statusCalls == rows.len
+
+    test "wait observa falha inicial HTTP e JSON e estado terminal":
+      for (mode, code, state) in [("http401", 401, "requestError"),
+                                  ("invalid_json", 200, "requestError"),
+                                  ("failed", 200, "failed"),
+                                  ("cancelled", 200, "cancelled")]:
+        resetMock(mode)
+        let work = tmpRoot / ("obs_" & mode)
+        createDir(work)
+        let r = runCli(["wait", "--slug", "alice/torchnim-gpu", "--interval", "0",
+                        "--max-wait", "10", "--api-base", apiBase, "--creds", credsFile],
+                        workingDir = work)
+        check r.code == 1
+        let raw = readFile(work / "mini_ia.observations.jsonl")
+        let rows = raw.strip().splitLines()
+        require rows.len == 1
+        let row = parseJson(rows[0])
+        check row["state"].getStr() == state
+        check row["http_code"].getInt() == code
+        check row["reward"].kind == JNull
+        check not row["action_applied"].getBool()
+        check not raw.contains(FakeKey)
+        check not raw.contains("OOM on GPU")
+        check not raw.contains("invalid credentials")
+        check not raw.contains("not-json")
+
+    test "wait conserva retry 404 e registra a espera realmente solicitada":
+      resetMock("notfound_then_complete")
+      let work = tmpRoot / "obsretry"
+      createDir(work)
+      let r = runCli(["wait", "--slug", "alice/torchnim-gpu", "--interval", "0",
+                      "--max-wait", "10", "--api-base", apiBase, "--creds", credsFile],
+                      workingDir = work)
+      check r.code == 0
+      let rows = readFile(work / "mini_ia.observations.jsonl").strip().splitLines().mapIt(parseJson(it))
+      require rows.len == 2
+      check rows[0]["http_code"].getInt() == 404
+      check rows[1]["previous_delay_sec"].getInt() == 5
+      check rows[1]["elapsed_sec"].getInt() >= 5
+      check rows[1]["consecutive_404_before"].getInt() == 1
+      check rows[1]["state"].getStr() == "complete"
+      check rows[1]["reward"].kind == JNull
+
+    test "wait nao copia estado desconhecido no log":
+      resetMock("unknown_then_complete")
+      let work = tmpRoot / "obsprivacy"
+      createDir(work)
+      let r = runCli(["wait", "--slug", "alice/torchnim-gpu", "--interval", "0",
+                      "--max-wait", "10", "--api-base", apiBase, "--creds", credsFile],
+                      workingDir = work)
+      check r.code == 0
+      let raw = readFile(work / "mini_ia.observations.jsonl")
+      let rows = raw.strip().splitLines().mapIt(parseJson(it))
+      require rows.len == 2
+      check rows[0]["state"].getStr() == "unknown"
+      check not raw.contains("PRIVATE_PAYLOAD_123")
+      check not rows[1]["status_changed"].getBool()
+
+    test "wait usa intervalo base limitado, sem aplicar sugestao":
+      resetMock("unknown_then_complete")
+      let work = tmpRoot / "obsbaseline"
+      createDir(work)
+      let r = runCli(["wait", "--slug", "alice/torchnim-gpu", "--interval", "1",
+                      "--max-wait", "10", "--api-base", apiBase, "--creds", credsFile],
+                      workingDir = work)
+      check r.code == 0
+      let rows = readFile(work / "mini_ia.observations.jsonl").strip().splitLines().mapIt(parseJson(it))
+      require rows.len == 2
+      check rows[0]["baseline_interval_sec"].getInt() == 5
+      check rows[1]["previous_delay_sec"].getInt() == 5
+      check rows[1]["elapsed_sec"].getInt() >= 5
+      check not rows[1]["action_applied"].getBool()
+      withLock gState.lock:
+        check gState.statusCalls == 2
 
     test "output baixa kernel.log e arquivos em subdiretório":
       resetMock("normal")

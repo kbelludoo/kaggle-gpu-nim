@@ -12,3 +12,5 @@ mini_ia.log
 *.tftbin.lz
 *.tftbin.manifest.json
 *.tftw
+
+mini_ia.observations.jsonl
