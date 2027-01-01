@@ -13,8 +13,8 @@
 ## all_proxy/ALL_PROXY, com bypass por no_proxy/NO_PROXY e localhost.
 ## O valor do proxy nunca é impresso.
 
-import std/[algorithm, base64, httpclient, json, os, strformat, strutils, times, uri]
-import mini_ia
+import std/[algorithm, base64, httpclient, json, monotimes, os, strformat, strutils, times, uri]
+import mini_ia, poll_observer
 
 const
   DefaultApiBase = "https://www.kaggle.com/api/v1"
@@ -1024,7 +1024,8 @@ proc apiStatusRaw(cfg: CliConfig, auth: AuthInfo): tuple[node: JsonNode, httpCod
   try:
     resp = client.request(url, httpMethod = HttpGet)
   except CatchableError as e:
-    fail(&"falha de rede em GET /kernels/status: {e.msg}")
+    result.errMsg = &"falha de rede em GET /kernels/status: {e.msg}"
+    return
   let body = resp.body
   result.httpCode = resp.code.int
   if not isOkStatus(resp.code):
@@ -1033,7 +1034,7 @@ proc apiStatusRaw(cfg: CliConfig, auth: AuthInfo): tuple[node: JsonNode, httpCod
   try:
     result.node = parseJson(body)
   except JsonParsingError:
-    fail(&"resposta JSON inválida de GET /kernels/status: {sanitizeBody(body)}")
+    result.errMsg = &"resposta JSON inválida de GET /kernels/status: {sanitizeBody(body)}"
 
 proc apiStatus(cfg: CliConfig, auth: AuthInfo): JsonNode =
   let res = apiStatusRaw(cfg, auth)
@@ -1130,63 +1131,58 @@ proc waitForCompletion(cfg: CliConfig, auth: AuthInfo): string =
   let inicioWait = epochTime()
   let deadline = inicioWait + cfg.maxWaitSec.float64
   var notFoundRetries = 0
-  var ultimoStatus = ""
-  var statusMudouRecente = false
-  var iaKaggle = carregarMiniIaKaggle()
-  var medidasPoll: MedidasKaggle
-  var pollPendente = false
+  var previousState = unknown
+  var previousDelay = -1
+  # Old weights were trained on unverified labels. Keep that file untouched.
+  let iaKaggle = novaMiniIaKaggle()
+  let baseline = if cfg.intervalSec == 0: 0 else: clamp(cfg.intervalSec, 5, 60)
   while true:
+    let started = getMonoTime()
     let res = apiStatusRaw(cfg, auth)
+    let latency = (getMonoTime() - started).inMilliseconds
+    let timedOut = epochTime() >= deadline
+    let statusRaw = if res.errMsg.len == 0:
+                      res.node.getOrDefault("status").getStr("")
+                    else: ""
+    let statusLow = statusRaw.strip().toLowerAscii()
+    let state = if res.errMsg.len > 0: requestError else: classifyPoll(statusLow)
+    let changed = previousState notin {unknown, requestError} and
+                  state notin {unknown, requestError} and state != previousState
+    let measures = MedidasKaggle(
+      tempoDecorridoSec: int((epochTime() - inicioWait).max(0.0)),
+      falhasPoll: notFoundRetries,
+      statusMudouRecente: changed)
+    let suggestion = iaKaggle.ajustar(measures, baseIntervaloSec = baseline,
+                                    baseTimeoutSec = cfg.timeoutSec)
+    observePoll(measures, state, res.httpCode, latency, previousDelay,
+                baseline, (if baseline == 0: 0 else: suggestion.intervaloPollSec),
+                notFoundRetries, timedOut)
     if res.errMsg.len > 0:
-      if res.httpCode == 404 and notFoundRetries < 3 and epochTime() < deadline:
+      if res.httpCode == 404 and notFoundRetries < 3 and not timedOut:
         inc notFoundRetries
         echo &"status: aguardando criação da run (tentativa {notFoundRetries}/3)..."
+        previousDelay = 5
         sleep(5000)
         continue
       fail(res.errMsg)
     notFoundRetries = 0
-    let node = res.node
-    let statusRaw = node.getOrDefault("status").getStr("")
-    let statusLow = statusRaw.strip().toLowerAscii()
-    let failureNode = node.getOrDefault("failureMessage")
+    previousState = state
+    let failureNode = res.node.getOrDefault("failureMessage")
     let failureMsg = if failureNode != nil and failureNode.kind == JString:
                        failureNode.getStr("").strip()
                      else: ""
-    statusMudouRecente = ultimoStatus.len > 0 and
-                         statusLow != ultimoStatus
-    ultimoStatus = statusLow
     echo &"status: {statusRaw}"
-    # Sinal real do loop: o poll anterior detectou mudanca de
-    # status (bom) ou so repetiu o mesmo status (ruim).
-    if pollPendente and statusLow != "complete" and
-       statusLow notin ["error", "failed", "cancelacknowledged", "cancelled", "canceled"]:
-      iaKaggle.aprender(medidasPoll, saida = 0,
-                        funcionou = statusMudouRecente)
-      pollPendente = false
-    if statusLow == "complete":
-      if pollPendente:
-        iaKaggle.aprender(medidasPoll, saida = 0, funcionou = true)
+    if state == complete:
       return statusRaw
-    if statusLow in ["error", "failed", "cancelacknowledged", "cancelled", "canceled"]:
-      if pollPendente:
-        iaKaggle.aprender(medidasPoll, saida = 0, funcionou = false)
+    if state in {failed, cancelled}:
       if failureMsg.len > 0:
         fail(&"kernel encerrou com status '{statusRaw}': {failureMsg}")
       fail(&"kernel encerrou com status '{statusRaw}'")
-    if epochTime() >= deadline:
+    if timedOut:
       fail(&"timeout aguardando conclusão após {cfg.maxWaitSec}s (último status: {statusRaw})")
-    # Mini IA especialista ajusta o polling dentro de 5..60s,
-    # em volta do intervalo configurado (padrao 10s sem dados).
-    medidasPoll = MedidasKaggle(
-      tempoDecorridoSec: int(epochTime() - inicioWait),
-      falhasPoll: notFoundRetries,
-      statusMudouRecente: statusMudouRecente)
-    let ajuste = iaKaggle.ajustar(medidasPoll,
-      baseIntervaloSec = cfg.intervalSec,
-      baseTimeoutSec = cfg.timeoutSec)
-    pollPendente = true
-    let sleepSec = if cfg.intervalSec == 0: 0 else: ajuste.intervaloPollSec
-    sleep(sleepSec * 1000)
+    # Compare a future candidate with this fixed baseline, not remote job success.
+    previousDelay = baseline
+    sleep(baseline * 1000)
 
 proc printHelp() =
   echo """kaggle_gpu — runner Nim puro para treinar torchnim na GPU do Kaggle

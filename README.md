@@ -257,7 +257,7 @@ Prova medida (`kbelludoolord/cublaslt-matmul-nim` version=1, parede 58 s, exit 0
 
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 29 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe` + 1 de `--cublaslt`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 34 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe` + 1 de `--cublaslt` + 5 de telemetria do wait) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
@@ -269,8 +269,8 @@ MIT
 
 ## Mini IA especialista (1,58 bit)
 
-`src/mini_ia.nim` é uma mini IA que entende somente do kaggle-gpu-nim: não conversa e não gasta cota sozinha. A partir de tempo decorrido, falhas de poll, mudança recente de status e tamanho da saída, ela ajusta o intervalo de polling do `wait` (limite 5–60 s, em volta do `--interval` configurado) e o timeout HTTP (limite 15–120 s). Pesos ternários -1/0/+1 empacotados 5 por byte; sem dados, mantém o padrão atual (10 s / 30 s).
+A mini IA de `src/mini_ia.nim` sugere intervalos de polling (5–60 s) e timeout HTTP (15–120 s) com pesos ternários -1/0/+1. No loop real de `wait` (também usado por `run`), o intervalo efetivo é a base configurada, limitada a 5–60 s, preservando explicitamente `--interval 0` e a espera de 5 s para novas execuções ainda não encontradas. O timeout HTTP não é alterado pela rede.
 
-Log persistente: ao aprender, a mini IA anexa uma linha legível em `mini_ia.log` (`ts=<epoch> entradas=<csv normalizado> ajuste=<saída> resultado=bom|ruim pesos=<hex ternário>`), para IA ou programador ler depois; ao abrir, ela relê o log e retoma os pesos da última linha válida, sem perder o que coletou ao reiniciar. Para zerar o aprendizado, apague o `mini_ia.log` (ausente ou corrompido = pesos iniciais, sem erro). Aprendizado ligado no loop do `wait`: cada poll registra se detectou mudança de status, e o desfecho complete/erro fecha o sinal.
+Cada consulta do loop, inclusive estados terminais e erros retornados, grava uma observação JSONL versão 1 em `mini_ia.observations.jsonl` no diretório de trabalho: tempo, estado em categorias fixas, mudança de estado, código HTTP, latência, espera anterior, base, sugestão e prazo. Sem slug, resposta, credencial, mensagem de erro ou conteúdo do job. O log não é enviado a nenhum serviço e para de crescer em 16 MiB (um processo CLI por histórico). Falha de gravação não derruba o programa.
 
-
+Uma mudança de estado ou conclusão do job não prova que o intervalo foi melhor. Por isso o loop registra `action_applied=false` e `reward=null`, não chama `aprender` e não carrega pesos de `mini_ia.log` legado. O arquivo antigo é preservado, assim como a API explícita. Treinamento exige rótulos auditados e comparação controlada de candidatos com a base, medindo atraso de detecção e número de chamadas; não use conclusão do job como recompensa. Nenhuma coleta inicia treinamento ou novas runs.

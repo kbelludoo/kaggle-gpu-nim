@@ -1,5 +1,5 @@
-import std/[unittest, os, strutils]
-import ../src/mini_ia
+import std/[unittest, os, strutils, json, tempfiles]
+import ../src/[mini_ia, poll_observer]
 
 suite "mini IA kaggle-gpu":
   test "empacotamento ternario sem erro":
@@ -48,13 +48,34 @@ suite "mini IA kaggle-gpu":
     writeFile(log, conteudo & "linha corrompida pesos=zz\n")
     check carregarMiniIaKaggle(log).pesos == ia.pesos
     removeFile(log)
-  test "loop ligado: poll que detecta mudanca grava log":
+  test "API legada aceita rotulo fornecido explicitamente":
     let log = getTempDir() / "mini_ia_loop_kaggle.log"
     removeFile(log)
     var ia = carregarMiniIaKaggle(log)
     let m = MedidasKaggle(tempoDecorridoSec: 600, falhasPoll: 0)
-    discard ia.ajustar(m)  # mesmo caminho do wait
-    ia.aprender(m, saida = 0, funcionou = true)  # status mudou
+    discard ia.ajustar(m)
+    ia.aprender(m, saida = 0, funcionou = true)  # rotulo explicito, nao inferido
     check readFile(log).contains("resultado=bom")
     check carregarMiniIaKaggle(log).pesos == ia.pesos
     removeFile(log)
+
+  test "observador preserva log cheio e falha de escrita":
+    let work = createTempDir("kaggle_obs_", "")
+    defer: removeDir(work)
+    let path = work / "obs.jsonl"
+    writeFile(path, repeat('x', 16 * 1024 * 1024))
+    observePoll(MedidasKaggle(), queued, 200, 1, -1, 10, 10, 0, false, path)
+    check getFileSize(path) == 16 * 1024 * 1024
+    observePoll(MedidasKaggle(), requestError, 0, 1, -1, 10, 10, 0, false, work)
+    check dirExists(work)
+    let other = work / "fresh.jsonl"
+    observePoll(MedidasKaggle(), requestError, 0, 1, -1, 10, 10, 0, false, other)
+    let row = parseJson(readFile(other))
+    check row["http_code"].kind == JNull
+    check row["reward"].kind == JNull
+    when not defined(windows):
+      let link = work / "link.jsonl"
+      createSymlink(other, link)
+      let before = readFile(other)
+      observePoll(MedidasKaggle(), running, 200, 1, 10, 10, 5, 0, false, link)
+      check readFile(other) == before
