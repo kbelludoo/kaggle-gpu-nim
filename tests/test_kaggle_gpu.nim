@@ -1083,6 +1083,34 @@ proc main() =
       check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
       check decoded == readFile("resident" / "cuda_graphs.nim")
 
+    test "gen-script --nccl embute só o nccl_allreduce Nim puro, sem .cu, com SHA-256":
+      let scriptOut = tmpRoot / "nccl_runner.py"
+      let r = runCli(["gen-script", "--nccl", "--arch", "auto",
+                      "--args", "--out metrics_nccl.json",
+                      "--out", scriptOut])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("nccl_allreduce.nim")
+      check txt.contains("metrics_nccl.json")
+      check txt.contains("CU_FILE = \"\"")
+      check not txt.contains("gpu_resident_kernels.cu")
+      check not txt.contains("cuda_graphs.nim")
+      check not txt.contains("cublaslt_matmul.nim")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      check entries.len == 1
+      let entry = entries[0]
+      check entry["path"].getStr() == "nccl_allreduce.nim"
+      let decoded = decode(entry["b64"].getStr())
+      check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
+      check decoded == readFile("resident" / "nccl_allreduce.nim")
+
     test "gen-script --ternary-scale embute treinador com defines de escala e args padrão":
       let scriptOut = tmpRoot / "ternary_scale_runner.py"
       let r = runCli(["gen-script", "--ternary-scale", "--arch", "auto",
