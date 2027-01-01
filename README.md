@@ -225,6 +225,35 @@ Dataset: 2.648 partidas ranked (71 puladas), split treino 1.802 / validação 31
 
 Pesos exportados: 82 KB (teto da régua: 256 KB; pares ≥ 62% e AUC ≥ 0,70 cumpridos com folga, acima da regra simples no mesmo teste). Grade completa (validação): B/0,75 → 77,9%; B/1,5 → 82,0%; A/0,75 → 87,7%; A/1,5 → 86,6%; A/3,0 → 87,6%; A/1,5 batch 64 → 87,6%; A/1,5 outra seed → 86,3%. A variante B (int4) oscila e fica abaixo da regra simples neste problema; a A (int8) é a que aprende além da contagem. Limites honestos: lote só BR e menor que a referência da RX 6600 (6.864 partidas, 88,1% pares / 84,0% mesmo nível / AUC 0,935, split diferente); número de prova de pipeline, não medida final do jogo — com o lote grande o mesmo comando reempacota e retreina.
 
+### Lote grande (107.453 partidas, ensemble 4x4096)
+
+Para 100k+ partidas o `tft_pack` original estoura RAM; `resident/tft_pack_stream.nim` empacota em duas passadas nos JSON (split determinístico por hash do `match_id`: 68% treino, 12% validação, 20% teste, vocabulário só de treino+validação, só set atual) e o runner ganhou `--ensemble N`: treina N membros com seeds deslocadas, exporta `pesos_s1..sN.tftw` e avalia a média das forças no teste, com os números individuais e do ensemble no JSON de métricas. Sem `--ensemble`, o comportamento é o de antes.
+
+```bash
+nim c -d:release --mm:orc -o:build/tft_pack_stream resident/tft_pack_stream.nim
+./build/tft_pack_stream --dataset <pasta/partidas> --out resident/tft_dataset_110k.tftbin --oculto 4096
+./build/kaggle_gpu dataset-push --slug SEU_USER/tft-ternary-dataset-110k \
+  --title "TFT Ternary Dataset 110k" --file resident/tft_dataset_110k.tftbin.lz
+./build/kaggle_gpu run --slug SEU_USER/tft-ternary-judge --title "TFT Ternary Judge" \
+  --resident-tft --arch auto --machine-shape NvidiaTeslaT4 \
+  --dataset SEU_USER/tft-ternary-dataset-110k \
+  --args "--dataset /kaggle/input/tft-ternary-dataset-110k/tft_dataset_110k.tftbin.lz --out metrics_tft_ensemble.json --save-weights pesos_4096.tftw --ensemble 4 --variant a --penalty 0.75 --epochs 40 --patience 10" \
+  --interval 15 --max-wait 3600 --out kaggle_out/tft_ensemble
+```
+
+Medido na Tesla T4 (conta `kbelludoolord`, dataset privado `tft-ternary-dataset-110k`): 112.651 arquivos lidos, 107.453 partidas ranked do set atual (treino 72.922 / validação 13.030 / teste 21.501, 5.198 puladas), vocabulário 599 (`D=608`, `H=4096`), `TFTB` 55.431.655 bytes (`.lz` 34.161.587), SHA-256 `297629272d66f584ebdb3215396bc8e042ccd06310fa1b89b88c3d610a565a2d`. Variante A (int8), penalty 0,75, batch 32, até 40 épocas com paciência 10; treino total dos 4 membros 1.828 s, `status: "PASS"`, NaN/Inf 0.
+
+| Régua no teste (21.501 partidas) | Melhor membro (seed 2234) | Ensemble 4x4096 | Regra simples |
+| :--- | ---: | ---: | ---: |
+| Pares do mesmo lobby | **88,4%** | 88,2% | 84,7% |
+| Pares do mesmo nível (185.714 pares) | 84,8% | 84,7% | 80,4% |
+| AUC top4 | **0,936** | 0,933 | 0,907 |
+| Erro médio de colocação | **0,73** | 0,75 | 0,85 |
+
+Limite honesto: o ensemble ficou **abaixo** do melhor membro. Dois dos quatro membros pararam cedo e fracos (seed 1234: melhor época 4, validação 84,5%, teste 84,3%; seed 4234: melhor época 8, validação 85,2%, teste 85,0%), enquanto os outros dois treinaram até perto do fim (seeds 2234 e 3234: validação 88,5%, teste 88,4% e 88,4%). A média com membros fracos puxa o conjunto para baixo; selecionar membros pela validação antes de votar é o próximo passo, ainda não implementado. Pesos: ~598 KB por membro, 2.394.155 bytes no total — acima do teto de 256 KB da régua original, que vale para a rede única de 512 do lote pequeno. E a comparação com os 87,8% do lote pequeno é só referência: dataset, split e tamanho de teste são outros (aqui o teste sozinho tem 21.501 partidas contra 529), então 88,4% aqui não é "ganho de 0,6 ponto" sobre a mesma régua — é a mesma julgadora medida com muito mais dado, acima da regra simples por 3,7 pontos nos pares.
+
+O caminho `--ensemble` do código atual foi reprovado curto na T4 em 2027-01-01 (`kbelludoolord/tft-ensemble-nim` version=2, parede 58 s, exit 0, `PASS`): ensemble de 2 membros no lote pequeno fez 86,5% nos pares (membros 86,5% e 84,9%, regra simples 85,3%, AUC 0,917), só para validar o caminho sem repetir o treino grande.
+
 ## Sonda das bibliotecas Nvidia (`--nvidia-probe`)
 
 `resident/nvidia_probe.nim` é Nim puro sem kernel CUDA: dentro do container ele mede GPUs visíveis (nome, compute capability, contagem), CUDA runtime/driver, cuBLAS, cuBLASLt, cuDNN, NCCL, cuRAND, cuSOLVER, cuSPARSE, cuSPARSELt, cuFFT, CUTLASS/CUB/Thrust (cabeçalhos), TensorRT, NVSHMEM, NVML, CUDA Graphs e nvcc — presente só com evidência (arquivo, versão de cabeçalho/soname ou função de versão via dynlib), ausente declarado ausente. Grava `metrics_probe.json` e imprime a tabela.
@@ -284,7 +313,7 @@ Prova medida (`kbelludoolord/ternary-scale-nim` version=1, exit 0, `status: PASS
 
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local, Windows/Linux; 36 cenários, incluindo os presets novos CUDA Graphs e ternary-scale e os cinco testes de telemetria do wait), usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 31 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe` + 1 de `--cublaslt` + 1 de `--cuda-graphs` + 1 de `--ternary-scale`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
@@ -296,8 +325,8 @@ MIT
 
 ## Mini IA especialista (1,58 bit)
 
-A mini IA de `src/mini_ia.nim` sugere intervalos de polling (5–60 s) e timeout HTTP (15–120 s) com pesos ternários -1/0/+1. No loop real de `wait` (também usado por `run`), o intervalo efetivo é a base configurada, limitada a 5–60 s, preservando explicitamente `--interval 0` e a espera de 5 s para novas execuções ainda não encontradas. O timeout HTTP não é alterado pela rede.
+`src/mini_ia.nim` é uma mini IA que entende somente do kaggle-gpu-nim: não conversa e não gasta cota sozinha. A partir de tempo decorrido, falhas de poll, mudança recente de status e tamanho da saída, ela ajusta o intervalo de polling do `wait` (limite 5–60 s, em volta do `--interval` configurado) e o timeout HTTP (limite 15–120 s). Pesos ternários -1/0/+1 empacotados 5 por byte; sem dados, mantém o padrão atual (10 s / 30 s).
 
-Cada consulta do loop, inclusive estados terminais e erros retornados, grava uma observação JSONL versão 1 em `mini_ia.observations.jsonl` no diretório de trabalho: tempo, estado em categorias fixas, mudança de estado, código HTTP, latência, espera anterior, base, sugestão e prazo. Sem slug, resposta, credencial, mensagem de erro ou conteúdo do job. O log não é enviado a nenhum serviço e para de crescer em 16 MiB (um processo CLI por histórico). Falha de gravação não derruba o programa.
+Log persistente: ao aprender, a mini IA anexa uma linha legível em `mini_ia.log` (`ts=<epoch> entradas=<csv normalizado> ajuste=<saída> resultado=bom|ruim pesos=<hex ternário>`), para IA ou programador ler depois; ao abrir, ela relê o log e retoma os pesos da última linha válida, sem perder o que coletou ao reiniciar. Para zerar o aprendizado, apague o `mini_ia.log` (ausente ou corrompido = pesos iniciais, sem erro). Aprendizado ligado no loop do `wait`: cada poll registra se detectou mudança de status, e o desfecho complete/erro fecha o sinal.
 
-Uma mudança de estado ou conclusão do job não prova que o intervalo foi melhor. Por isso o loop registra `action_applied=false` e `reward=null`, não chama `aprender` e não carrega pesos de `mini_ia.log` legado. O arquivo antigo é preservado, assim como a API explícita. Treinamento exige rótulos auditados e comparação controlada de candidatos com a base, medindo atraso de detecção e número de chamadas; não use conclusão do job como recompensa. Nenhuma coleta inicia treinamento ou novas runs.
+

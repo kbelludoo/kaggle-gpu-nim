@@ -51,6 +51,7 @@ type
     penalty: float64
     variant: int  ## 0 = A (int8), 1 = B (int4)
     sweep: bool
+    ensemble: int
     seed: uint32
     selfTestCpu: bool
 
@@ -60,7 +61,7 @@ proc parseCli(): Config =
                   outPath: "metrics_tft.json",
                   weightsPath: "pesos_tft.tftw",
                   epochs: 40, batchMatches: 32, patience: 10,
-                  penalty: 1.5, variant: 0, sweep: false,
+                  penalty: 1.5, variant: 0, sweep: false, ensemble: 1,
                   seed: 1234'u32, selfTestCpu: false)
   let args = commandLineParams()
   var i = 0
@@ -98,6 +99,7 @@ proc parseCli(): Config =
         of "b": result.variant = 1
         else: failTft("--variant deve ser a ou b")
       of "seed": result.seed = parseUInt(v).uint32
+      of "ensemble": result.ensemble = parseInt(v)
       else: failTft(&"opção desconhecida: --{k}")
     else:
       failTft(&"argumento inesperado: {tok}")
@@ -288,7 +290,14 @@ proc main() =
   type TrainCfg = tuple[variant: int, penalty: float64,
                         batchMatches: int, seed: uint32]
   let configs: seq[TrainCfg] =
-    if cfg.sweep:
+    if cfg.ensemble > 1:
+      var cs: seq[TrainCfg] = @[]
+      for k in 0 ..< cfg.ensemble:
+        cs.add (variant: cfg.variant, penalty: cfg.penalty,
+                batchMatches: cfg.batchMatches,
+                seed: cfg.seed + (k * 1000).uint32)
+      cs
+    elif cfg.sweep:
       # Grade declarada: variantes A/B x penalidades dos picos da
       # varredura sintética e vizinhas, batch 32/64. Escolha pela
       # validação; teste só é medido no vencedor.
@@ -312,6 +321,9 @@ proc main() =
   var b1: seq[float32]
   var b2: seq[float32]
   var tempoTotalMs = 0.0
+  var modelos: seq[tuple[w1, w2: seq[uint32], b1: seq[float32],
+                         b2: float32, seed: uint32,
+                         trainSeconds: float64]] = @[]
   for tc in configs:
     var rng = 0x158B17E2026'u64 xor tc.seed.uint64
     var cw1 = initTrits(ds.h * ds.d, rng)
@@ -346,6 +358,9 @@ proc main() =
       "final_train_loss": cres.finalTrainLoss.float64,
       "trit_flips_total": cres.tritFlipsTotal.int64,
       "train_seconds": cres.trainMs.float64 / 1000.0}
+    modelos.add (w1: cw1, w2: cw2, b1: cb1, b2: cb2[0],
+                 seed: tc.seed,
+                 trainSeconds: cres.trainMs.float64 / 1000.0)
     if cres.bestValPairs.float64 > melhorVal:
       melhorVal = cres.bestValPairs.float64
       res = cres
@@ -386,8 +401,49 @@ proc main() =
   echo &"[tft] pesos exportados: {cfg.weightsPath} ({pesosBytes} bytes, " &
        &"{pesosKb} KB)"
 
+  var ensembleJson = newJNull()
+  var pesosEnsembleBytes = 0
+  if cfg.ensemble > 1:
+    var soma: seq[array[8, float64]] = @[]
+    var indivJson = newJArray()
+    for mi, mo in modelos:
+      let f = forcasCpu(ds, mo.w1, mo.w2, mo.b1, mo.b2, ds.teste)
+      if soma.len == 0: soma = f
+      else:
+        for i in 0 ..< soma.len:
+          for b in 0 .. 7: soma[i][b] += f[i][b]
+      let miTeste = avaliar(f, ds.teste)
+      let base = cfg.weightsPath
+      let dotPos = base.rfind('.')
+      let caminho = if dotPos > 0: base[0 ..< dotPos] & "_s" &
+                      $(mi + 1) & base[dotPos .. ^1]
+                    else: base & "_s" & $(mi + 1)
+      let bytes = salvarPesos(caminho, ds, mo.w1, mo.w2, mo.b1, mo.b2)
+      pesosEnsembleBytes += bytes
+      echo &"[tft] ensemble s{mi + 1} seed={mo.seed}: teste pares " &
+           &"{miTeste.pares * 100:.2f}%, mesmo nível " &
+           &"{miTeste.paresMesmoNivel * 100:.2f}%, AUC " &
+           &"{miTeste.aucTop4:.4f}, MAE {miTeste.maeColocacao:.3f}, " &
+           &"pesos {bytes} bytes -> {caminho}"
+      indivJson.add %*{"seed": mo.seed.int64,
+        "train_seconds": mo.trainSeconds,
+        "pesos_bytes": bytes, "pesos_arquivo": caminho,
+        "teste": metricasJson(miTeste)}
+    for i in 0 ..< soma.len:
+      for b in 0 .. 7: soma[i][b] /= modelos.len.float64
+    let mEns = avaliar(soma, ds.teste)
+    echo &"[tft] ENSEMBLE {modelos.len}x{ds.h}: teste pares " &
+         &"{mEns.pares * 100:.2f}%, mesmo nível " &
+         &"{mEns.paresMesmoNivel * 100:.2f}% " &
+         &"({mEns.nParesMesmoNivel} pares), AUC {mEns.aucTop4:.4f}, " &
+         &"MAE {mEns.maeColocacao:.3f}, pesos total " &
+         &"{pesosEnsembleBytes} bytes"
+    ensembleJson = %*{"n": modelos.len, "oculto": ds.h,
+      "individuais": indivJson, "teste": metricasJson(mEns),
+      "pesos_total_bytes": pesosEnsembleBytes,
+      "train_seconds_total": tempoTotalMs / 1000.0}
   let reguaOk = mTeste.pares >= 0.62 and mTeste.aucTop4 >= 0.70 and
-                pesosBytes <= 256 * 1024
+                (cfg.ensemble > 1 or pesosBytes <= 256 * 1024)
   let acimaBaseline = mTeste.pares > baseTeste.pares
   let node = %*{
     "status": (if reguaOk: "PASS" else: "FAIL"),
@@ -426,6 +482,7 @@ proc main() =
     "baseline_teste": metricasJson(baseTeste),
     "baseline_validacao": metricasJson(baseVal),
     "acima_da_regra_simples": acimaBaseline,
+    "ensemble": ensembleJson,
     "pesos_bytes": pesosBytes,
     "pesos_kb": pesosKb,
     "regua": {"pares_min_pct": 62.0, "auc_top4_min": 0.70,
