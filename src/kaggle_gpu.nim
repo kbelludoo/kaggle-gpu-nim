@@ -70,6 +70,7 @@ type
     nvidiaProbeMode: bool
     cublasltMode: bool
     cudaGraphsMode: bool
+    ncclMode: bool
     ternaryScaleMode: bool
     tftDatasetPath: string
     filePath: string
@@ -410,7 +411,8 @@ proc generateBundleScript(cfg: CliConfig): string =
   # Sonda Nvidia e cuBLASLt são Nim puro sem kernel CUDA: cuFile vazio
   # pula o nvcc no script gerado (os outros presets exigem o .cu).
   let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile
-                elif cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode: ""
+                elif cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode or
+                cfg.ncclMode: ""
                 elif cfg.residentTftMode: "tft_kernels.cu"
                 elif cfg.residentTernaryMode or cfg.ternaryScaleMode: "ternary_train_kernels.cu"
                 else: "gpu_resident_kernels.cu").replace('\\', '/')
@@ -418,6 +420,7 @@ proc generateBundleScript(cfg: CliConfig): string =
                 elif cfg.nvidiaProbeMode: "nvidia_probe.nim"
                 elif cfg.cublasltMode: "cublaslt_matmul.nim"
                 elif cfg.cudaGraphsMode: "cuda_graphs.nim"
+                elif cfg.ncclMode: "nccl_allreduce.nim"
                 elif cfg.residentTftMode: "tft_runner.nim"
                 elif cfg.residentTernaryMode or cfg.ternaryScaleMode: "ternary_train_runner.nim"
                 elif cfg.residentMode: "gpu_resident_runner.nim"
@@ -433,12 +436,13 @@ proc generateBundleScript(cfg: CliConfig): string =
   if cfg.bundleDir.len == 0 and
      (cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
       cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode or
-      cfg.ternaryScaleMode):
+      cfg.ncclMode or cfg.ternaryScaleMode):
     # Preset embute só os fontes da própria suíte: a fonte do kernel
     # no Kaggle tem teto de 1 MB e as suítes não se importam entre si.
     let prefixo = if cfg.nvidiaProbeMode: "nvidia_probe"
                   elif cfg.cublasltMode: "cublaslt_"
                   elif cfg.cudaGraphsMode: "cuda_graphs"
+                  elif cfg.ncclMode: "nccl_"
                   elif cfg.residentTftMode: "tft_"
                   elif cfg.residentTernaryMode or cfg.ternaryScaleMode: "ternary_train_"
                   else: "gpu_resident_"
@@ -714,7 +718,7 @@ if __name__ == "__main__":
 proc generateScript(cfg: CliConfig): string =
   if cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
      cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode or
-     cfg.ternaryScaleMode or cfg.bundleDir.len > 0:
+     cfg.ncclMode or cfg.ternaryScaleMode or cfg.bundleDir.len > 0:
     return generateBundleScript(cfg)
   let repo = if cfg.repo.len > 0: cfg.repo else: DefaultRepo
   let branch = if cfg.branch.len > 0: cfg.branch else: DefaultBranch
@@ -1240,6 +1244,7 @@ Opções principais:
   --nvidia-probe              Empacota sonda Nim puro das bibliotecas Nvidia (resident/nvidia_probe.nim, sem .cu)
   --cublaslt                  Empacota matmul cuBLASLt Nim puro via dynlib (resident/cublaslt_matmul.nim, sem .cu)
   --cuda-graphs               Empacota CUDA Graphs Nim puro via dynlib (resident/cuda_graphs.nim, sem .cu)
+  --nccl                      Empacota all-reduce NCCL Nim puro via dynlib nas 2 GPUs (resident/nccl_allreduce.nim, sem .cu)
   --ternary-scale             Treinador ternario em escala 1024->4096->4096->64 (~21,2M pesos, resident/ternary_train_*)
   --tft-dataset arquivo.tftbin.lz Dataset binario TFT comprimido embutido no bundle (SHA-256 no bundle)
   --file caminho              Arquivo do dataset-push (ex.: resident/tft_dataset.tftbin.lz)
@@ -1355,6 +1360,8 @@ proc parseCli(): CliConfig =
         result.cublasltMode = optBoolVal()
       of "cuda-graphs":
         result.cudaGraphsMode = optBoolVal()
+      of "nccl":
+        result.ncclMode = optBoolVal()
       of "ternary-scale":
         result.ternaryScaleMode = optBoolVal()
       of "tft-dataset":

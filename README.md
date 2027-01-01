@@ -332,9 +332,33 @@ Prova medida (`kbelludoolord/q8-0-dp4a-streaming-nim` version=1, exit 0, `status
 
 O gap do Q8_0 contra o FP32 fechou e inverteu: **7,1× o Q8_0 escalar e 3,50× o FP32** na mesma régua, com fidelidade praticamente igual à do Q8_0 antigo (cosseno 0,999985 contra 0,999993; a pequena queda é a quantização da ativação por bloco) e `nan_inf=0`. Os 249,4 GB/s são ~78% do teto teórico de 320 GB/s da T4 — o kernel já é limitado por banda de memória, não por conta. Limites declarados: layout em planos (não é o `block_q8_0` interleaved do ggml), quantização da ativação fora do kernel medido e matriz sintética 8192×8192 da sub-prova 2B, não um modelo real.
 
+## All-reduce NCCL nas 2 T4 (`--nccl`)
+
+`resident/nccl_allreduce.nim` é Nim puro sem kernel CUDA: carrega `libcudart` e `libnccl.so.2` via dynlib e executa a primeira coletiva NCCL real entre as 2 GPUs — all-reduce de soma FP32 em processo único com 2 ranks (`ncclCommInitAll` + `ncclGroupStart`/`End` em volta de cada `ncclAllReduce`, stream e buffers send/recv próprios por GPU). É a base do data-parallel do treinador ternário (somar gradientes/trits entre GPUs). Conferência exata sem tolerância: rank `r` preenche `(i mod 1024) + r*1000` (inteiros pequenos exatos em FP32) e a soma esperada é conferida elemento a elemento nos 2 ranks. Grava `metrics_nccl.json`.
+
+```bash
+nim c -d:release --mm:orc -o:build/nccl_allreduce resident/nccl_allreduce.nim
+./build/nccl_allreduce --self-test-cpu --out trabalho/self_test_nccl.json
+./build/kaggle_gpu run --slug SEU_USER/nccl-all-reduce --title "NCCL all-reduce Nim" \
+  --nccl --arch auto --machine-shape NvidiaTeslaT4 \
+  --args "--out metrics_nccl.json" --interval 10 --max-wait 600 \
+  --out kaggle_out/nccl
+```
+
+Prova medida (`kbelludoolord/nccl-all-reduce-nim` version=2, parede 35 s, exit 0, `status: PASS`, Nim 2.4.4, **2× Tesla T4** CC 7.5, NCCL 2.28.3; a v1 falhou no `ncclCommInitRank` com o uniqueId passado por ponteiro — ele vai por valor — e foi corrigida para `ncclCommInitAll`): **0 divergências** nos 4 tamanhos nos 2 ranks, mediana por all-reduce (relógio monotônico após sincronizar as 2 streams):
+
+| Elementos FP32 | Bytes/rank | Mediana | Banda algorítmica = barramento* |
+| ---: | ---: | ---: | ---: |
+| 1.024 | 4 KiB | 37,1 µs | 0,11 GB/s |
+| 65.536 | 256 KiB | 123,8 µs | 2,12 GB/s |
+| 1.048.576 | 4 MiB | 692,9 µs | 6,05 GB/s |
+| 16.777.216 | 64 MiB | 10.059,7 µs | **6,67 GB/s** |
+
+\* Fator de barramento `2*(n-1)/n = 1` para n=2. Limites honestos: `cudaDeviceCanAccessPeer` voltou **false** nesta execução (sem P2P direto entre as T4, que também não têm NVLink), então o NCCL usa staging interno — o transporte exato não é medido aqui (`transport_measured: false` no JSON) e os 6,67 GB/s refletem esse caminho, não um teto de PCIe. Processo único com 2 ranks; broadcast/all-gather e múltiplos processos ficam para fatias futuras.
+
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local, Windows/Linux; 36 cenários, incluindo os presets novos CUDA Graphs e ternary-scale e os cinco testes de telemetria do wait), usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local, Windows/Linux; 37 cenários, incluindo os presets novos CUDA Graphs, ternary-scale e nccl e os cinco testes de telemetria do wait), usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
