@@ -25,10 +25,20 @@
 
 namespace cg = cooperative_groups;
 
+// Dimensões parametrizáveis por -D (preset --ternary-scale compila a
+// mesma rede bem maior); sem define, o padrão histórico não muda.
+#ifndef T_IN
 #define T_IN       128
+#endif
+#ifndef T_H1
 #define T_H1       256
+#endif
+#ifndef T_H2
 #define T_H2       256
+#endif
+#ifndef T_OUT
 #define T_OUT      16
+#endif
 
 #define T_W1       (T_H1 * T_IN)
 #define T_W2       (T_H2 * T_H1)
@@ -102,6 +112,10 @@ typedef struct {
     double samples_per_sec;
     int last_cuda_error;
     int pad0;
+    // Memória livre do device medida (cudaMemGetInfo) antes e depois
+    // de todas as alocações do treino; delta = custo real na VRAM.
+    unsigned long long mem_free_before_alloc;
+    unsigned long long mem_free_after_alloc;
 } TTrainResult;
 
 typedef struct {
@@ -1180,6 +1194,11 @@ int ternary_train_persistent(
     if (num_blocks < 1) num_blocks = 1;
     out->num_blocks = num_blocks;
 
+    {
+        size_t free_b = 0, total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b), out->last_cuda_error, cleanup);
+        out->mem_free_before_alloc = (unsigned long long)free_b;
+    }
     CUDA_CHECK(cudaMalloc(&d_xq, (size_t)n_train * T_IN * sizeof(int8_t)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_xsc, (size_t)n_train * sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_y, (size_t)n_train * sizeof(int)), out->last_cuda_error, cleanup);
@@ -1226,6 +1245,11 @@ int ternary_train_persistent(
     CUDA_CHECK(cudaMalloc(&d_sloss, (size_t)batch_size * sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_lhist, 2 * sizeof(float)), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMalloc(&d_flips, sizeof(unsigned long long)), out->last_cuda_error, cleanup);
+    {
+        size_t free_b = 0, total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b), out->last_cuda_error, cleanup);
+        out->mem_free_after_alloc = (unsigned long long)free_b;
+    }
 
     CUDA_CHECK(cudaMemcpy(d_xq, train_x_q8, (size_t)n_train * T_IN * sizeof(int8_t), cudaMemcpyHostToDevice), out->last_cuda_error, cleanup);
     CUDA_CHECK(cudaMemcpy(d_xsc, train_x_scale, (size_t)n_train * sizeof(float), cudaMemcpyHostToDevice), out->last_cuda_error, cleanup);

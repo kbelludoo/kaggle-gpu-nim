@@ -931,6 +931,66 @@ proc main() =
       check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
       check decoded == readFile("resident" / "cublaslt_matmul.nim")
 
+    test "gen-script --cuda-graphs embute só o cuda_graphs Nim puro, sem .cu, com SHA-256":
+      let scriptOut = tmpRoot / "cuda_graphs_runner.py"
+      let r = runCli(["gen-script", "--cuda-graphs", "--arch", "auto",
+                      "--args", "--out metrics_cuda_graphs.json",
+                      "--out", scriptOut])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("cuda_graphs.nim")
+      check txt.contains("metrics_cuda_graphs.json")
+      check txt.contains("CU_FILE = \"\"")
+      check not txt.contains("gpu_resident_kernels.cu")
+      check not txt.contains("cublaslt_matmul.nim")
+      check not txt.contains("nvidia_probe.nim")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      check entries.len == 1
+      let entry = entries[0]
+      check entry["path"].getStr() == "cuda_graphs.nim"
+      let decoded = decode(entry["b64"].getStr())
+      check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
+      check decoded == readFile("resident" / "cuda_graphs.nim")
+
+    test "gen-script --ternary-scale embute treinador com defines de escala e args padrão":
+      let scriptOut = tmpRoot / "ternary_scale_runner.py"
+      let r = runCli(["gen-script", "--ternary-scale", "--arch", "auto",
+                      "--out", scriptOut])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("ternary_train_runner.nim")
+      check txt.contains("ternary_train_kernels.cu")
+      check txt.contains("-DT_IN=1024")
+      check txt.contains("-DT_H1=4096")
+      check txt.contains("-DT_H2=4096")
+      check txt.contains("-DT_OUT=64")
+      check txt.contains("-d:TIn=1024")
+      check txt.contains("-d:TH1=4096")
+      check txt.contains("--variant b --steps 100 --scale")
+      check txt.contains("metrics_ternary_scale.json")
+      check not txt.contains("cuda_graphs.nim")
+      check not txt.contains("cublaslt_matmul.nim")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      check entries.len == 2
+      for entry in entries:
+        let decoded = decode(entry["b64"].getStr())
+        check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
+        check decoded == readFile("resident" / entry["path"].getStr())
+
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
   for _ in 1 .. 30:

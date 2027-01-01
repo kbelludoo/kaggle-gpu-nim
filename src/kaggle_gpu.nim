@@ -69,6 +69,8 @@ type
     residentTftMode: bool
     nvidiaProbeMode: bool
     cublasltMode: bool
+    cudaGraphsMode: bool
+    ternaryScaleMode: bool
     tftDatasetPath: string
     filePath: string
     bundleDir: string
@@ -408,34 +410,37 @@ proc generateBundleScript(cfg: CliConfig): string =
   # Sonda Nvidia e cuBLASLt são Nim puro sem kernel CUDA: cuFile vazio
   # pula o nvcc no script gerado (os outros presets exigem o .cu).
   let cuFile = (if cfg.cuFile.len > 0: cfg.cuFile
-                elif cfg.nvidiaProbeMode or cfg.cublasltMode: ""
+                elif cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode: ""
                 elif cfg.residentTftMode: "tft_kernels.cu"
-                elif cfg.residentTernaryMode: "ternary_train_kernels.cu"
+                elif cfg.residentTernaryMode or cfg.ternaryScaleMode: "ternary_train_kernels.cu"
                 else: "gpu_resident_kernels.cu").replace('\\', '/')
   let target = (if cfg.target.len > 0 and cfg.target != DefaultTarget: cfg.target
                 elif cfg.nvidiaProbeMode: "nvidia_probe.nim"
                 elif cfg.cublasltMode: "cublaslt_matmul.nim"
+                elif cfg.cudaGraphsMode: "cuda_graphs.nim"
                 elif cfg.residentTftMode: "tft_runner.nim"
-                elif cfg.residentTernaryMode: "ternary_train_runner.nim"
+                elif cfg.residentTernaryMode or cfg.ternaryScaleMode: "ternary_train_runner.nim"
                 elif cfg.residentMode: "gpu_resident_runner.nim"
                 else: cfg.target).replace('\\', '/')
   let arch = if cfg.arch.len > 0: cfg.arch else: DefaultArch
   let nimVer = if cfg.nimVersion.len > 0: cfg.nimVersion else: DefaultNimVersion
   let saveGlobs = if cfg.saveGlobs.len > 0: cfg.saveGlobs
                   elif cfg.residentTftMode: @["*.log", "*.json", "*.tftw"]
-                  elif cfg.residentTernaryMode: @["*.log", "*.json", "*.i2s"]
+                  elif cfg.residentTernaryMode or cfg.ternaryScaleMode: @["*.log", "*.json", "*.i2s"]
                   else: @["*.log", "*.json"]
 
   var files = collectBundleFiles(bundleDir)
   if cfg.bundleDir.len == 0 and
      (cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
-      cfg.nvidiaProbeMode or cfg.cublasltMode):
+      cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode or
+      cfg.ternaryScaleMode):
     # Preset embute só os fontes da própria suíte: a fonte do kernel
     # no Kaggle tem teto de 1 MB e as suítes não se importam entre si.
     let prefixo = if cfg.nvidiaProbeMode: "nvidia_probe"
                   elif cfg.cublasltMode: "cublaslt_"
+                  elif cfg.cudaGraphsMode: "cuda_graphs"
                   elif cfg.residentTftMode: "tft_"
-                  elif cfg.residentTernaryMode: "ternary_train_"
+                  elif cfg.residentTernaryMode or cfg.ternaryScaleMode: "ternary_train_"
                   else: "gpu_resident_"
     var filtrados: seq[tuple[rel, full: string]] = @[]
     for item in files:
@@ -498,7 +503,21 @@ proc generateBundleScript(cfg: CliConfig): string =
          "Para TFT, use o dataset comprimido .tftbin.lz do tft_pack.")
   let cuLit = pyStrLiteral(cuFile)
   let targetLit = pyStrLiteral(target)
-  let argsLit = pyStrLiteral(cfg.targetArgs)
+  # Escala ternária: mesma rede compilada 1024->4096->4096->64
+  # (~21,2M pesos) via defines no nvcc e no Nim; argumentos padrão
+  # rodam a variante B (int4) em modo --scale.
+  let effectiveArgs = if cfg.ternaryScaleMode and cfg.targetArgs.len == 0:
+        "--variant b --steps 100 --scale --out metrics_ternary_scale.json"
+      else: cfg.targetArgs
+  let argsLit = pyStrLiteral(effectiveArgs)
+  let nvccDefinesLit = pyStrList(
+    if cfg.ternaryScaleMode:
+      @["-DT_IN=1024", "-DT_H1=4096", "-DT_H2=4096", "-DT_OUT=64"]
+    else: @[])
+  let nimDefinesLit = pyStrList(
+    if cfg.ternaryScaleMode:
+      @["-d:TIn=1024", "-d:TH1=4096", "-d:TH2=4096", "-d:TOut=64"]
+    else: @[])
   let archLit = pyStrLiteral(arch)
   let nimVerLit = pyStrLiteral(nimVer)
   let globsLit = pyStrList(saveGlobs)
@@ -520,6 +539,8 @@ TARGET_ARGS = {argsLit}
 ARCH = {archLit}
 NIM_VERSION = {nimVerLit}
 SAVE_GLOBS = {globsLit}
+NVCC_DEFINES = {nvccDefinesLit}
+NIM_DEFINES = {nimDefinesLit}
 WORK_DIR = "/kaggle/working"
 SRC_DIR = "/tmp/kaggle_bundle"
 SO_NAME = "libgpu_resident.so"
@@ -654,6 +675,7 @@ def main():
     if CU_FILE:
         run([
             "nvcc", "-O3", f"-arch={{eff_arch}}", "-shared", "-Xcompiler", "-fPIC",
+        ] + NVCC_DEFINES + [
             CU_FILE, "-o", SO_NAME, "-lcudart",
         ], cwd=SRC_DIR, env=env)
         so_path = os.path.join(SRC_DIR, SO_NAME)
@@ -664,6 +686,7 @@ def main():
 
     run([
         "nim", "c", "-d:release", "--mm:orc",
+    ] + NIM_DEFINES + [
         "-o:resident_target", TARGET,
     ], cwd=SRC_DIR, env=env)
     bin_path = os.path.join(SRC_DIR, "resident_target")
@@ -690,7 +713,8 @@ if __name__ == "__main__":
 
 proc generateScript(cfg: CliConfig): string =
   if cfg.residentMode or cfg.residentTernaryMode or cfg.residentTftMode or
-     cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.bundleDir.len > 0:
+     cfg.nvidiaProbeMode or cfg.cublasltMode or cfg.cudaGraphsMode or
+     cfg.ternaryScaleMode or cfg.bundleDir.len > 0:
     return generateBundleScript(cfg)
   let repo = if cfg.repo.len > 0: cfg.repo else: DefaultRepo
   let branch = if cfg.branch.len > 0: cfg.branch else: DefaultBranch
@@ -1219,6 +1243,8 @@ Opções principais:
   --resident-tft              Empacota julgadora ternaria de TFT (resident/tft_*)
   --nvidia-probe              Empacota sonda Nim puro das bibliotecas Nvidia (resident/nvidia_probe.nim, sem .cu)
   --cublaslt                  Empacota matmul cuBLASLt Nim puro via dynlib (resident/cublaslt_matmul.nim, sem .cu)
+  --cuda-graphs               Empacota CUDA Graphs Nim puro via dynlib (resident/cuda_graphs.nim, sem .cu)
+  --ternary-scale             Treinador ternario em escala 1024->4096->4096->64 (~21,2M pesos, resident/ternary_train_*)
   --tft-dataset arquivo.tftbin.lz Dataset binario TFT comprimido embutido no bundle (SHA-256 no bundle)
   --file caminho              Arquivo do dataset-push (ex.: resident/tft_dataset.tftbin.lz)
   --auto-slug                 Push com slug vazio; Kaggle gera o slug a partir do --title
@@ -1331,6 +1357,10 @@ proc parseCli(): CliConfig =
         result.nvidiaProbeMode = optBoolVal()
       of "cublaslt":
         result.cublasltMode = optBoolVal()
+      of "cuda-graphs":
+        result.cudaGraphsMode = optBoolVal()
+      of "ternary-scale":
+        result.ternaryScaleMode = optBoolVal()
       of "tft-dataset":
         result.tftDatasetPath = needVal()
       of "file":
