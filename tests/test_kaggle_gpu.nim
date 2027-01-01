@@ -901,6 +901,36 @@ proc main() =
       check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
       check decoded == readFile("resident" / "nvidia_probe.nim")
 
+    test "gen-script --cublaslt embute só o matmul Nim puro, sem .cu, com SHA-256":
+      let scriptOut = tmpRoot / "cublaslt_runner.py"
+      let r = runCli(["gen-script", "--cublaslt", "--arch", "auto",
+                      "--args", "--out metrics_cublaslt.json",
+                      "--out", scriptOut])
+      check r.code == 0
+      check fileExists(scriptOut)
+      let txt = readFile(scriptOut)
+      check txt.contains("cublaslt_matmul.nim")
+      check txt.contains("metrics_cublaslt.json")
+      check txt.contains("CU_FILE = \"\"")
+      # Bundle do preset só leva o matmul: nada das outras suítes.
+      check not txt.contains("gpu_resident_kernels.cu")
+      check not txt.contains("ternary_train_kernels.cu")
+      check not txt.contains("tft_kernels.cu")
+      check not txt.contains("nvidia_probe.nim")
+      var bundleJsonLine = ""
+      for line in txt.splitLines():
+        if line.startsWith("BUNDLE_FILES = "):
+          bundleJsonLine = line["BUNDLE_FILES = ".len .. ^1]
+          break
+      check bundleJsonLine.len > 0
+      let entries = parseJson(bundleJsonLine)
+      check entries.len == 1
+      let entry = entries[0]
+      check entry["path"].getStr() == "cublaslt_matmul.nim"
+      let decoded = decode(entry["b64"].getStr())
+      check sha256HexTest(decoded) == entry["sha256"].getStr().toLowerAscii()
+      check decoded == readFile("resident" / "cublaslt_matmul.nim")
+
   # Medição de latência (30 execuções de check-auth)
   var samples: seq[float64] = @[]
   for _ in 1 .. 30:

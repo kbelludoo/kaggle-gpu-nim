@@ -39,8 +39,10 @@ viável nesta alocação.
 
 ## Ordem sugerida das próximas fatias
 
-1. **cuBLASLt** — matmul INT8/FP16 com escala como régua honesta contra o
-   streaming `I2_S_DP4A` atual, na mesma build completa.
+1. **cuBLASLt** — FEITA (`--cublaslt`, `resident/cublaslt_matmul.nim`,
+   Nim puro via dynlib): matmul FP16/INT8 conferido contra oráculo CPU
+   e medido na T4 como régua honesta contra o streaming `I2_S_DP4A`
+   (números no README). Próximo uso: epílogo/escala no treino.
 2. **CUDA Graphs** — capturar o passo de treino residente; medir overhead
    de launch antes/depois.
 3. **NCCL nas 2 T4** — data-parallel com all-reduce; a alocação medida tem

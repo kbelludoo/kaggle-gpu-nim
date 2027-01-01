@@ -240,9 +240,24 @@ nim c -d:release --mm:orc -o:build/nvidia_probe resident/nvidia_probe.nim
 
 Prova medida (`kbelludoolord/nvidia-probe` version=3, parede 47,0 s, exit 0, `status: PASS`, Nim 2.4.4): **2× Tesla T4** CC 7.5 (40 SMs cada), CUDA 13.0 / driver 580.178.04, cuBLAS/cuBLASLt 13.1.1, cuDNN 9.14.0, NCCL 2.28.3, cuRAND 10.4.0, cuSOLVER 12.0.4, cuSPARSE 12.6.3, cuSPARSELt 0.8.0, cuFFT 12.0.0, CUB/Thrust em `include/cccl`, NVSHMEM (soname 3), NVML e CUDA Graphs presentes; **CUTLASS e TensorRT ausentes** nos caminhos padrão. Mapa completo com uso no treino ternário e como ligar cada biblioteca em Nim: [`docs/nvidia-stack.md`](docs/nvidia-stack.md).
 
+## Matmul cuBLASLt (`--cublaslt`)
+
+`resident/cublaslt_matmul.nim` é Nim puro sem kernel CUDA: carrega `libcudart` e `libcublasLt` via dynlib (constantes de enum conferidas nos bindings gerados do cabeçalho oficial), roda matmul FP16 (acumulação FP32) e INT8 (acumulação INT32), confere elemento a elemento em 64×64×64 contra oráculo CPU em Nim e mede 4096×4096×4096 com 5 aquecimentos + 30 repetições (mediana, eventos CUDA). Layouts são tentados em ordem fixa até um passar no oráculo; recusa fica registrada com o código medido. É a régua honesta da biblioteca da Nvidia contra o streaming ternário `I2_S_DP4A` — o caminho ternário não muda. Grava `metrics_cublaslt.json`.
+
+```bash
+nim c -d:release --mm:orc -o:build/cublaslt_matmul resident/cublaslt_matmul.nim
+./build/cublaslt_matmul --self-test-cpu --out trabalho/self_test_cublaslt.json
+./build/kaggle_gpu run --slug SEU_USER/cublaslt-matmul --title "cuBLASLt Matmul Nim" \
+  --cublaslt --arch auto --machine-shape NvidiaTeslaT4 \
+  --args "--out metrics_cublaslt.json" --interval 10 --max-wait 600 \
+  --out kaggle_out/cublaslt
+```
+
+Prova medida (`kbelludoolord/cublaslt-matmul-nim` version=1, parede 58 s, exit 0, `status: PASS`, Nim 2.4.4, Tesla T4 CC 7.5, cuBLASLt 13.1.1, CUDA runtime 13.0): **FP16** layout NN col-major, erro relativo máximo 9,6e-7 na conferência 64³ (0 fora da tolerância de 0,01), mediana **6,6608 ms** em 4096³ = **20,63 TFLOPS**; **INT8** layout NN col-major com escala INT32 (escala FP32 recusada com status 7 em todos os layouts), erro **exato (0)** na conferência, mediana **12,6085 ms** = **10,90 TOPS**. Limite honesto: é o primeiro algoritmo do heurístico no layout NN — piso medido da biblioteca, não pico da placa (saída FP32 no FP16 e NN no INT8 não são o caminho rápido dos tensor cores).
+
 ## Testes
 
-Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 28 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe`) usando dois servidores HTTP mock locais:
+Suíte de caixa-preta **100% Nim puro** (zero Python local; portável Windows `build/kaggle_gpu.exe` / Linux `build/kaggle_gpu`; 29 cenários: 18 originais + 5 de bundle/residente/normalização `/code/` + 1 de `--machine-shape` + 1 de `--resident-ternary` + 1 de `--sweep` + 1 de `--resident-tft` + 1 de `--nvidia-probe` + 1 de `--cublaslt`) usando dois servidores HTTP mock locais:
 
 ```powershell
 nim c -r -d:release --mm:orc --threads:on -o:build/test_kaggle_gpu.exe tests/test_kaggle_gpu.nim
