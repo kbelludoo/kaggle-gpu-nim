@@ -667,6 +667,7 @@ proc bwFormatName(f: int): string =
   of 2: "Q8_0"
   of 3: "I2_S"
   of 4: "I2_S_DP4A"
+  of 5: "Q8_0_DP4A"
   else: "UNKNOWN"
 
 proc cNameToString(a: array[64, char]): string =
@@ -833,13 +834,13 @@ proc main() =
   let libBytes = if fileExists(cfg.libPath): getFileSize(cfg.libPath) else: 0'i64
   echo &"[resident_runner] binarios: runner={runnerBytes} bytes, lib={libBytes} bytes"
 
-  # Sub-prova 2B: Streaming Uncached Bitwidth (5 formatos incluindo I2_S_DP4A)
-  var bwEntries: array[5, BitwidthEntry]
+  # Sub-prova 2B: Streaming Uncached Bitwidth (6 formatos incl. I2_S_DP4A e Q8_0_DP4A)
+  var bwEntries: array[6, BitwidthEntry]
   let bwRc = bwFn(cfg.bwRepeats.cint, addr bwEntries[0])
   var bwOk = (bwRc == 0)
   var bwJson = newJArray()
   let fp32AvgUs = bwEntries[0].avgUs
-  for f in 0 ..< 5:
+  for f in 0 ..< 6:
     let e = bwEntries[f]
     if e.ok != 1 or e.nanOrInfCount != 0: bwOk = false
     let speedupVsFp32 = if e.avgUs > 0.0 and fp32AvgUs > 0.0: fp32AvgUs / e.avgUs else: 0.0

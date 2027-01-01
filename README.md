@@ -312,6 +312,26 @@ O mesmo treinador ternário de nascença compilado bem maior: dimensões paramet
 
 Prova medida (`kbelludoolord/ternary-scale-nim` version=1, exit 0, `status: PASS`, Nim 2.4.4, Tesla T4 CC 7.5): 100 passos batch 64 num único launch cooperativo, perda **4,1526 → 3,0410 (−26,8%)**, 9.808.568 flips de trit, NaN/Inf 0; tempo de GPU **16.994,95 ms = 5,88 passos/s** (169,95 ms/passo). Estado de treino **20.234.624 bytes = 0,953 byte/peso** (pesos I2_S linha 5.308.416 + coluna 4.259.840 + acumulador int4 10.616.832 + escalas/bias 49.536); delta de VRAM medido 31.457.280 bytes (inclui dataset, ativações e buffers). Extrapolação linear declarada (estimativa, não medição): a 0,953 byte/peso caberiam ~**10,49 bilhões de pesos em 10 GB**, mas no ritmo medido cada passo batch 64 levaria ~84 s nessa escala — memória não é o gargalo, velocidade por passo é; escalar de verdade pede batch maior e kernels mais eficientes, não só caber.
 
+## Streaming Q8_0 com `__dp4a` (`Q8_0_DP4A`, W8A8)
+
+A sub-prova 2B ganhou um sexto formato, `Q8_0_DP4A`: mesmos 34 bytes por bloco de 32 pesos do `Q8_0`, mas em planos separados (todos os `qs` int8 contíguos, depois todas as escalas FP16) para leitura alinhada `uint4` e 4 `__dp4a` por leitura, com a ativação quantizada por bloco de 32 (escala própria por bloco, preparada uma vez no host da medição, fora do tempo do kernel — igual ao `x_q8` já usado pelo `I2_S_DP4A`). Kernel: 1 warp por linha, `x_q8` em shared memory como `uint4`. Os formatos antigos e o caminho ternário não mudam; o megakernel `MODE_Q8_0` continua o escalar antigo.
+
+```bash
+./build/kaggle_gpu run --resident --slug SEU_USER/q8-dp4a --title "Q8_0 dp4a streaming Nim" \
+  --out kaggle_out/q8-dp4a
+```
+
+Prova medida (`kbelludoolord/q8-0-dp4a-streaming-nim` version=1, exit 0, `status: PASS`, parede 55 s, Nim 2.4.4, Tesla T4 CC 7.5; streaming 8192×8192, pool 285,2 MB, 10 reps, todos na mesma execução):
+
+| Formato | avg | GB/s | GW/s | Vs FP32 | Cosseno vs FP32 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 1001,2 us | 268,1 | 67,0 | 1,00× | 1,000000 |
+| Q8_0 (escalar antigo) | 2025,2 us | 35,2 | 33,1 | 0,49× | 0,999993 |
+| **`Q8_0_DP4A` (W8A8)** | **285,9 us** | **249,4** | **234,7** | **3,50×** | **0,999985** |
+| `I2_S_DP4A` (ternário, referência) | 135,5 us | 123,8 | 495,3 | 7,39× | 0,943349 |
+
+O gap do Q8_0 contra o FP32 fechou e inverteu: **7,1× o Q8_0 escalar e 3,50× o FP32** na mesma régua, com fidelidade praticamente igual à do Q8_0 antigo (cosseno 0,999985 contra 0,999993; a pequena queda é a quantização da ativação por bloco) e `nan_inf=0`. Os 249,4 GB/s são ~78% do teto teórico de 320 GB/s da T4 — o kernel já é limitado por banda de memória, não por conta. Limites declarados: layout em planos (não é o `block_q8_0` interleaved do ggml), quantização da ativação fora do kernel medido e matriz sintética 8192×8192 da sub-prova 2B, não um modelo real.
+
 ## Testes
 
 Suíte de caixa-preta **100% Nim puro** (zero Python local, Windows/Linux; 36 cenários, incluindo os presets novos CUDA Graphs e ternary-scale e os cinco testes de telemetria do wait), usando dois servidores HTTP mock locais:

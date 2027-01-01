@@ -36,7 +36,8 @@ namespace cg = cooperative_groups;
 #define BW_Q8_0      2
 #define BW_I2_S      3
 #define BW_I2_S_DP4A 4
-#define BW_NUM_FMTS  5
+#define BW_Q8_0_DP4A 5
+#define BW_NUM_FMTS  6
 
 #define SUP_RING_CAPACITY 64
 #define SUP_VECTOR_DIM    64
@@ -848,6 +849,62 @@ __global__ void k_bw_i2_s_dp4a(
     }
 }
 
+// Q8_0_DP4A (W8A8): mesmos 34 bytes/bloco de 32 pesos do Q8_0, mas em planos
+// separados (qs contiguos, depois escalas FP16) para leitura uint4 alinhada e
+// __dp4a. Ativacao quantizada por bloco de 32 (escala propria por bloco).
+// 1 warp = 1 linha (8 linhas por bloco), x_q8 em shared como uint4 (sem
+// conflito de banco na leitura vetorizada), 4 __dp4a por uint4 de pesos.
+__global__ void k_bw_q8_0_dp4a(
+    const uint8_t* __restrict__ w,
+    const int32_t* __restrict__ x_q8_i32,
+    const float* __restrict__ x_scales,
+    float* __restrict__ y,
+    int rows,
+    int cols
+) {
+    __shared__ uint4 sx16[512];      // cols <= 8192 (8192 bytes int8)
+    __shared__ float sx_scale[256];  // cols / 32 escalas
+    int n16 = cols / 16;
+    int n_blocks = cols / Q8_BLOCK_SIZE;
+    const uint4* x16 = (const uint4*)x_q8_i32;
+    for (int i = (int)threadIdx.x; i < n16; i += BLOCK_SIZE) {
+        sx16[i] = x16[i];
+    }
+    for (int i = (int)threadIdx.x; i < n_blocks; i += BLOCK_SIZE) {
+        sx_scale[i] = x_scales[i];
+    }
+    __syncthreads();
+
+    int wid = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int r = (int)blockIdx.x * 8 + wid;
+    if (r >= rows) return;
+
+    const uint4* w4 = (const uint4*)(w + (size_t)r * (size_t)cols);
+    const uint16_t* w_scales =
+        (const uint16_t*)(w + (size_t)rows * (size_t)cols) + (size_t)r * n_blocks;
+    float acc = 0.0f;
+    for (int i = lane; i < n16; i += 32) {
+        uint4 v = w4[i];
+        uint4 xv = sx16[i];
+        int s = 0;
+        s = __dp4a((int32_t)v.x, (int32_t)xv.x, s);
+        s = __dp4a((int32_t)v.y, (int32_t)xv.y, s);
+        s = __dp4a((int32_t)v.z, (int32_t)xv.z, s);
+        s = __dp4a((int32_t)v.w, (int32_t)xv.w, s);
+        int b = i >> 1; // 16 pesos por uint4 = meio bloco de 32
+        acc += (float)s * (half_bits_to_float(w_scales[b]) * sx_scale[b]);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) {
+        y[r] = acc;
+    }
+}
+
 // ============================================================================
 // Prova 3: Supervisor Persistente + Ring-Buffer na VRAM (1 launch <<<1,256>>>)
 // ============================================================================
@@ -1350,6 +1407,9 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
     uint16_t* h_fp16 = (uint16_t*)malloc(n_weights * sizeof(uint16_t));
     size_t q8_bytes = (size_t)rows * (size_t)(cols / Q8_BLOCK_SIZE) * Q8_BLOCK_BYTES;
     uint8_t* h_q8 = (uint8_t*)malloc(q8_bytes);
+    uint8_t* h_q8_soa = (uint8_t*)malloc(q8_bytes);
+    int8_t* h_x_q8b = (int8_t*)malloc((size_t)cols * sizeof(int8_t));
+    float* h_x_scales = (float*)malloc((size_t)(cols / Q8_BLOCK_SIZE) * sizeof(float));
     size_t i2s_uints = n_weights / 16;
     uint32_t* h_i2s = (uint32_t*)calloc(i2s_uints, sizeof(uint32_t));
     double* samples = (double*)calloc((size_t)repeats, sizeof(double));
@@ -1360,12 +1420,14 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
     float x_inv_s = 0.0f;
     float* d_x = NULL;
     int8_t* d_x_q8 = NULL;
+    int8_t* d_x_q8b = NULL;
+    float* d_x_scales = NULL;
     float* d_y = NULL;
     cudaEvent_t ev_start = NULL, ev_stop = NULL;
     int rc = -1;
 
     memset(out_entries, 0, BW_NUM_FMTS * sizeof(BitwidthEntry));
-    if (!h_x || !h_x_q8 || !h_ref_y || !h_cur_y || !h_fp32 || !h_fp16 || !h_q8 || !h_i2s || !samples) goto cleanup;
+    if (!h_x || !h_x_q8 || !h_ref_y || !h_cur_y || !h_fp32 || !h_fp16 || !h_q8 || !h_q8_soa || !h_x_q8b || !h_x_scales || !h_i2s || !samples) goto cleanup;
 
     for (int i = 0; i < cols; ++i) {
         float vx = ((float)(bw_rng(&seed) & 0xFFFFu) / 32768.0f) - 1.0f;
@@ -1409,6 +1471,34 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
             }
         }
     }
+    // Q8_0_DP4A: mesmos blocos em planos separados (qs, depois escalas FP16)
+    for (int r = 0; r < rows; ++r) {
+        size_t b_row = (size_t)r * (size_t)(cols / Q8_BLOCK_SIZE) * Q8_BLOCK_BYTES;
+        uint8_t* qs_dst = h_q8_soa + (size_t)r * (size_t)cols;
+        uint8_t* sc_dst = h_q8_soa + (size_t)rows * (size_t)cols
+            + (size_t)r * (size_t)(cols / Q8_BLOCK_SIZE) * 2;
+        for (int b = 0; b < cols / Q8_BLOCK_SIZE; ++b) {
+            const uint8_t* blk = h_q8 + b_row + (size_t)b * Q8_BLOCK_BYTES;
+            memcpy(qs_dst + (size_t)b * Q8_BLOCK_SIZE, blk + 2, Q8_BLOCK_SIZE);
+            sc_dst[b * 2] = blk[0];
+            sc_dst[b * 2 + 1] = blk[1];
+        }
+    }
+    // Ativacao quantizada por bloco de 32 para o Q8_0_DP4A (W8A8)
+    for (int b = 0; b < cols / Q8_BLOCK_SIZE; ++b) {
+        float amax = 0.0f;
+        for (int j = 0; j < Q8_BLOCK_SIZE; ++j) {
+            float av = fabsf(h_x[b * Q8_BLOCK_SIZE + j]);
+            if (av > amax) amax = av;
+        }
+        float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        h_x_scales[b] = d;
+        float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        for (int j = 0; j < Q8_BLOCK_SIZE; ++j) {
+            h_x_q8b[b * Q8_BLOCK_SIZE + j] =
+                quant_i8_sym_round(h_x[b * Q8_BLOCK_SIZE + j] * inv_d);
+        }
+    }
     // Quantizacao ternaria I2_S com limiar 0.333f
     for (size_t i = 0; i < n_weights; ++i) {
         float v = h_fp32[i];
@@ -1421,6 +1511,10 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
     CUDA_CHECK(cudaMalloc(&d_y, (size_t)rows * sizeof(float)), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaMemcpy(d_x_q8, h_x_q8, (size_t)cols * sizeof(int8_t), cudaMemcpyHostToDevice), out_entries[0].last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMalloc(&d_x_q8b, (size_t)cols * sizeof(int8_t)), out_entries[0].last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMalloc(&d_x_scales, (size_t)(cols / Q8_BLOCK_SIZE) * sizeof(float)), out_entries[0].last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMemcpy(d_x_q8b, h_x_q8b, (size_t)cols * sizeof(int8_t), cudaMemcpyHostToDevice), out_entries[0].last_cuda_error, cleanup);
+    CUDA_CHECK(cudaMemcpy(d_x_scales, h_x_scales, (size_t)(cols / Q8_BLOCK_SIZE) * sizeof(float), cudaMemcpyHostToDevice), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaEventCreate(&ev_start), out_entries[0].last_cuda_error, cleanup);
     CUDA_CHECK(cudaEventCreate(&ev_stop), out_entries[0].last_cuda_error, cleanup);
 
@@ -1438,6 +1532,7 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
         if (fmt == BW_FP32) { h_src = h_fp32; bpb = n_weights * 4; n_bufs = 2; }
         else if (fmt == BW_FP16) { h_src = h_fp16; bpb = n_weights * 2; n_bufs = 3; }
         else if (fmt == BW_Q8_0) { h_src = h_q8; bpb = q8_bytes; n_bufs = 4; }
+        else if (fmt == BW_Q8_0_DP4A) { h_src = h_q8_soa; bpb = q8_bytes; n_bufs = 4; }
         else { h_src = h_i2s; bpb = i2s_uints * 4; n_bufs = 16; }
 
         e->num_buffers = n_bufs;
@@ -1458,6 +1553,7 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
         else if (fmt == BW_FP16) k_bw_fp16<<<rows, BLOCK_SIZE>>>((const uint16_t*)d_bufs[0], d_x, d_y, rows, cols);
         else if (fmt == BW_Q8_0) k_bw_q8_0<<<rows, BLOCK_SIZE>>>((const uint8_t*)d_bufs[0], d_x, d_y, rows, cols);
         else if (fmt == BW_I2_S) k_bw_i2_s<<<rows, BLOCK_SIZE>>>((const uint32_t*)d_bufs[0], d_x, d_y, rows, cols, i2s_scale);
+        else if (fmt == BW_Q8_0_DP4A) k_bw_q8_0_dp4a<<<rows / 8, BLOCK_SIZE>>>((const uint8_t*)d_bufs[0], (const int32_t*)d_x_q8b, d_x_scales, d_y, rows, cols);
         else k_bw_i2_s_dp4a<<<rows / 8, BLOCK_SIZE>>>((const uint32_t*)d_bufs[0], (const int32_t*)d_x_q8, i2s_scale * x_q8_scale, d_y, rows, cols);
         CUDA_CHECK(cudaGetLastError(), e->last_cuda_error, fmt_cleanup);
         CUDA_CHECK(cudaDeviceSynchronize(), e->last_cuda_error, fmt_cleanup);
@@ -1483,6 +1579,7 @@ int gpu_bench_bitwidths(int repeats, BitwidthEntry* out_entries) {
             else if (fmt == BW_FP16) k_bw_fp16<<<rows, BLOCK_SIZE>>>((const uint16_t*)d_bufs[bi], d_x, d_y, rows, cols);
             else if (fmt == BW_Q8_0) k_bw_q8_0<<<rows, BLOCK_SIZE>>>((const uint8_t*)d_bufs[bi], d_x, d_y, rows, cols);
             else if (fmt == BW_I2_S) k_bw_i2_s<<<rows, BLOCK_SIZE>>>((const uint32_t*)d_bufs[bi], d_x, d_y, rows, cols, i2s_scale);
+            else if (fmt == BW_Q8_0_DP4A) k_bw_q8_0_dp4a<<<rows / 8, BLOCK_SIZE>>>((const uint8_t*)d_bufs[bi], (const int32_t*)d_x_q8b, d_x_scales, d_y, rows, cols);
             else k_bw_i2_s_dp4a<<<rows / 8, BLOCK_SIZE>>>((const uint32_t*)d_bufs[bi], (const int32_t*)d_x_q8, i2s_scale * x_q8_scale, d_y, rows, cols);
             CUDA_CHECK(cudaEventRecord(ev_stop, 0), e->last_cuda_error, fmt_cleanup);
             CUDA_CHECK(cudaEventSynchronize(ev_stop), e->last_cuda_error, fmt_cleanup);
@@ -1521,6 +1618,8 @@ cleanup:
     if (ev_stop) cudaEventDestroy(ev_stop);
     if (d_x) cudaFree(d_x);
     if (d_x_q8) cudaFree(d_x_q8);
+    if (d_x_q8b) cudaFree(d_x_q8b);
+    if (d_x_scales) cudaFree(d_x_scales);
     if (d_y) cudaFree(d_y);
     free(h_x);
     free(h_x_q8);
@@ -1529,6 +1628,9 @@ cleanup:
     free(h_fp32);
     free(h_fp16);
     free(h_q8);
+    free(h_q8_soa);
+    free(h_x_q8b);
+    free(h_x_scales);
     free(h_i2s);
     free(samples);
     return rc;
